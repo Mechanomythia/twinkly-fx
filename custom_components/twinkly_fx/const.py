@@ -7,6 +7,7 @@ FPS = 25
 
 SERVICE_PLAY = "play"
 SERVICE_STOP = "stop"
+SERVICE_UPLOAD_MOVIE = "upload_movie"
 
 ATTR_EFFECT = "effect"
 ATTR_DURATION = "duration"

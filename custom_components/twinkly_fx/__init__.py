@@ -29,9 +29,10 @@ from .const import (
     FPS,
     SERVICE_PLAY,
     SERVICE_STOP,
+    SERVICE_UPLOAD_MOVIE,
 )
 from .device import TwinklyDevice, TwinklyFxError
-from .effects import EFFECTS
+from .effects import EFFECTS, MOVIES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -44,6 +45,27 @@ PLAY_SCHEMA = cv.make_entity_service_schema(
         vol.Optional(ATTR_ONLY_IF_ON, default=True): cv.boolean,
     }
 )
+
+
+UPLOAD_SCHEMA = cv.make_entity_service_schema(
+    {vol.Required("movie", default="warm_twinkle"): vol.In(list(MOVIES))}
+)
+
+
+def _heights(devs: list[TwinklyDevice]) -> dict[str, list[float]]:
+    """Per-string LED heights 0..1: layout y normalised over all mapped strings,
+    else LED order (fine for a string wound upward around the tree)."""
+    ys = [c.get("y", 0) for d in devs if d.coords for c in d.coords]
+    y_min, y_max = (min(ys), max(ys)) if ys else (0.0, 1.0)
+    span = (y_max - y_min) or 1.0
+    return {
+        d.host: (
+            [(c.get("y", 0) - y_min) / span for c in d.coords]
+            if d.coords
+            else [i / d.n for i in range(d.n)]
+        )
+        for d in devs
+    }
 
 
 def _target_entities(hass: HomeAssistant, call: ServiceCall) -> set[str]:
@@ -124,6 +146,31 @@ class FxRunner:
             self._run(active, effect, duration), f"{DOMAIN}_{effect}"
         )
 
+    async def upload_movie(self, hosts: list[str], movie: str) -> None:
+        """Render a looping effect and store it on the strings as their movie."""
+        await self.stop()
+        devs = [self._device(h) for h in hosts]
+        try:
+            await asyncio.gather(*(d.async_prepare() for d in devs))
+            name, cls = MOVIES[movie]
+            fx = cls(_heights(devs))
+            n_frames = round(fx.loop * FPS)
+
+            def render_all() -> dict[str, list[bytes]]:
+                out: dict[str, list[bytes]] = {d.host: [] for d in devs}
+                for f in range(n_frames):
+                    frame = fx.render(f / FPS)
+                    for d in devs:
+                        pad = b"\x00" * (d.bpl - 3)
+                        out[d.host].append(b"".join(bytes(p) + pad for p in frame[d.host]))
+                return out
+
+            frames = await self.hass.async_add_executor_job(render_all)
+            for d in devs:
+                await d.upload_movie(name, frames[d.host], FPS)
+        except TwinklyFxError as err:
+            raise HomeAssistantError(str(err)) from err
+
     async def stop(self) -> None:
         if self.task and not self.task.done():
             self.task.cancel()
@@ -137,18 +184,7 @@ class FxRunner:
             for d in devs:
                 await d.set_mode("rt")
 
-            # heights 0..1: layout y normalised over all mapped strings, else LED order
-            ys = [c.get("y", 0) for d in devs if d.coords for c in d.coords]
-            y_min, y_max = (min(ys), max(ys)) if ys else (0.0, 1.0)
-            span = (y_max - y_min) or 1.0
-            heights = {
-                d.host: (
-                    [(c.get("y", 0) - y_min) / span for c in d.coords]
-                    if d.coords
-                    else [i / d.n for i in range(d.n)]
-                )
-                for d in devs
-            }
+            heights = _heights(devs)
             fx = EFFECTS[effect](heights, duration)
 
             loop = asyncio.get_running_loop()
@@ -190,8 +226,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def handle_stop(call: ServiceCall) -> None:
         await runner.stop()
 
+    async def handle_upload(call: ServiceCall) -> None:
+        hosts = _hosts_for(hass, _target_entities(hass, call))
+        if not hosts:
+            raise ServiceValidationError("No Twinkly lights in the target")
+        await runner.upload_movie(hosts, call.data["movie"])
+
     hass.services.async_register(DOMAIN, SERVICE_PLAY, handle_play, schema=PLAY_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_STOP, handle_stop)
+    hass.services.async_register(DOMAIN, SERVICE_UPLOAD_MOVIE, handle_upload, schema=UPLOAD_SCHEMA)
     return True
 
 
@@ -199,4 +242,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await entry.runtime_data.stop()
     hass.services.async_remove(DOMAIN, SERVICE_PLAY)
     hass.services.async_remove(DOMAIN, SERVICE_STOP)
+    hass.services.async_remove(DOMAIN, SERVICE_UPLOAD_MOVIE)
     return True

@@ -31,6 +31,24 @@ class Fake:
         a.router.add_get("/xled/v1/gestalt", gestalt); a.router.add_post("/xled/v1/login", login)
         a.router.add_post("/xled/v1/verify", verify); a.router.add_route("*", "/xled/v1/led/mode", mode)
         a.router.add_get("/xled/v1/led/layout/full", layout)
+        self.uploads = []
+        async def movie_full(r):
+            if not auth(r): return web.Response(status=401)
+            body = await r.read(); self.uploads.append(("full", r.path, len(body), self.mode))
+            return web.json_response({"code": 1000, "frames_number": len(body) // (self.n * 3)})
+        async def movie_json(r):
+            if not auth(r): return web.Response(status=401)
+            if r.method == "GET": return web.json_response({"movies": [{"id": 0, "name": "Merle"}], "code": 1000})
+            body = await r.json(); self.uploads.append(("json", r.path, body))
+            return web.json_response({"id": 7, "code": 1000} if r.path.endswith("new") else {"code": 1000})
+        if self.gen1:
+            a.router.add_post("/xled/v1/led/movie/full", movie_full)
+            a.router.add_post("/xled/v1/led/movie/config", movie_json)
+        else:
+            a.router.add_post("/xled/v1/movies/full", movie_full)
+            a.router.add_route("*", "/xled/v1/movies", movie_json)
+            a.router.add_post("/xled/v1/movies/new", movie_json)
+            a.router.add_post("/xled/v1/movies/current", movie_json)
         return a
     def datagram_received(self, data, addr):
         raw = base64.b64decode(self.token)
@@ -79,6 +97,10 @@ async def main():
     [f.modes.clear() for f in fakes]
     await fx.play([f.ip for f in fakes], "sparkle_wave", 1.0, True); await fx.task
     for f in fakes: print(f"run4 {f.ip}: modes={f.modes} final={f.mode}")
+    # 5. upload the warm twinkle movie
+    [f.modes.clear() for f in fakes]
+    await fx.upload_movie([f.ip for f in fakes], "warm_twinkle")
+    for f in fakes: print(f"run5 {f.ip}: uploads={f.uploads} modes={f.modes} final={f.mode}")
     await sess.close(); await hass.async_stop()
 
 asyncio.run(main())

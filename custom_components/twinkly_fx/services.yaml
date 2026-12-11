@@ -11,6 +11,7 @@ play:
         select:
           options:
             - sparkle_wave
+            - warm_twinkle
     duration:
       default: 8
       selector:
@@ -25,3 +26,17 @@ play:
         boolean:
 
 stop:
+
+upload_movie:
+  target:
+    entity:
+      integration: twinkly
+      domain: light
+  fields:
+    movie:
+      required: true
+      default: warm_twinkle
+      selector:
+        select:
+          options:
+            - warm_twinkle

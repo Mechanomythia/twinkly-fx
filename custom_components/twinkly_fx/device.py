@@ -7,6 +7,7 @@ import logging
 import os
 import socket
 import time
+import uuid
 
 import aiohttp
 
@@ -113,6 +114,71 @@ class TwinklyDevice:
             self.name, self.host, self.n, self.proto, "yes" if self.coords else "index",
         )
         self._ready = True
+
+    async def _post_bytes(self, path: str, payload: bytes):
+        for attempt in (1, 2):
+            if not self._token or time.monotonic() > self._expires - 60:
+                await self._login()
+            try:
+                async with self._session.post(
+                    f"http://{self.host}/xled/v1/{path}",
+                    data=payload,
+                    headers={
+                        "X-Auth-Token": self._token,
+                        "Content-Type": "application/octet-stream",
+                    },
+                    timeout=aiohttp.ClientTimeout(total=60),
+                ) as resp:
+                    status = resp.status
+                    data = await resp.json(content_type=None) if status == 200 else None
+            except (aiohttp.ClientError, TimeoutError) as err:
+                raise TwinklyFxError(f"{self.host} {path}: {err}") from err
+            if status == 401 and attempt == 1:
+                self._token = None
+                continue
+            if status != 200:
+                raise TwinklyFxError(f"{self.host} {path}: HTTP {status}")
+            return data or {}
+        raise TwinklyFxError(f"{self.host} {path}: unauthorized")
+
+    async def upload_movie(self, name: str, frames: list[bytes], fps: int) -> None:
+        """Upload a looping movie and make it the one that plays in movie mode.
+        Gen1 has a single movie slot (overwritten); Gen2+ adds it to the movie list."""
+        payload = b"".join(frames)
+        await self.set_mode("off")
+        if self.proto == 1:
+            await self._post_bytes("led/movie/full", payload)
+            await self._req(
+                "POST",
+                "led/movie/config",
+                {
+                    "frame_delay": round(1000 / fps),
+                    "leds_number": self.n,
+                    "frames_number": len(frames),
+                },
+            )
+        else:
+            movie = await self._req(
+                "POST",
+                "movies/new",
+                {
+                    "name": name,
+                    "unique_id": str(uuid.uuid4()).upper(),
+                    "descriptor_type": "rgb_raw",
+                    "leds_per_frame": self.n,
+                    "frames_number": len(frames),
+                    "fps": fps,
+                },
+            )
+            await self._post_bytes("movies/full", payload)
+            movie_id = movie.get("id")
+            if movie_id is None:  # some firmwares don't echo the id: look it up
+                movies = (await self._req("GET", "movies")).get("movies", [])
+                movie_id = next((m["id"] for m in reversed(movies) if m.get("name") == name), None)
+            if movie_id is not None:
+                await self._req("POST", "movies/current", {"id": movie_id})
+        await self.set_mode("movie")
+        _LOGGER.info("%s: uploaded movie '%s' (%s frames)", self.name, name, len(frames))
 
     async def get_mode(self) -> str:
         return (await self._req("GET", "led/mode")).get("mode", "movie")

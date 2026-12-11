@@ -26,6 +26,22 @@ data:
 `twinkly_fx.stop` ends the running effect and restores the previous mode.
 Calling `play` again during an effect takes over without flashing back in between.
 
+## Base movie
+
+```yaml
+action: twinkly_fx.upload_movie
+target:
+  entity_id: [light.gen1, light.gen2]
+data:
+  movie: warm_twinkle
+```
+
+Renders a seamless 20 s loop and stores it on the strings, so the base look runs on the
+devices themselves (no streaming, works without HA). Gen1 strings have a single movie slot,
+which gets overwritten; Gen2+ add it to their movie list (re-uploading adds another copy).
+After an effect, strings return to movie mode, i.e. this loop. `sparkle_wave` draws the same
+base with the same per-LED parameters, so the handover is barely visible.
+
 ## Effects
 
 Effects live in `custom_components/twinkly_fx/effects.py`. Each gets per-string LED heights

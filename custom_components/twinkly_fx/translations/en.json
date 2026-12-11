@@ -32,6 +32,16 @@
     "stop": {
       "name": "Stop effect",
       "description": "Stops the running effect and restores the lights' previous mode."
+    },
+    "upload_movie": {
+      "name": "Upload movie",
+      "description": "Renders a looping effect and stores it on the selected Twinkly lights as the movie they play. Gen1 strings have one movie slot, which gets overwritten.",
+      "fields": {
+        "movie": {
+          "name": "Movie",
+          "description": "Which looping effect to upload."
+        }
+      }
     }
   }
 }
