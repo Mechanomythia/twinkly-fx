@@ -1,0 +1,14 @@
+{
+  "domain": "twinkly_fx",
+  "name": "Twinkly FX",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["twinkly"],
+  "documentation": "https://github.com/Mechanomythia/twinkly-fx",
+  "issue_tracker": "https://github.com/Mechanomythia/twinkly-fx/issues",
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "0.1.0"
+}

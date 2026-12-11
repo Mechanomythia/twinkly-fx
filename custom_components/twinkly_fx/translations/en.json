@@ -1,0 +1,37 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Twinkly FX",
+        "description": "Realtime effects for the Twinkly lights you already have in Home Assistant. Nothing to configure."
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Twinkly FX is already set up."
+    }
+  },
+  "services": {
+    "play": {
+      "name": "Play effect",
+      "description": "Streams a realtime effect to the selected Twinkly lights, then puts them back in their previous mode.",
+      "fields": {
+        "effect": {
+          "name": "Effect",
+          "description": "Which effect to play."
+        },
+        "duration": {
+          "name": "Duration",
+          "description": "How long the effect runs, in seconds."
+        },
+        "only_if_on": {
+          "name": "Only if on",
+          "description": "Skip lights that are currently off."
+        }
+      }
+    },
+    "stop": {
+      "name": "Stop effect",
+      "description": "Stops the running effect and restores the lights' previous mode."
+    }
+  }
+}

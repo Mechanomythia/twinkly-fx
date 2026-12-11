@@ -1,0 +1,135 @@
+"""Minimal async Twinkly client: auth, mode, layout and realtime UDP frames."""
+
+from __future__ import annotations
+
+import base64
+import logging
+import os
+import socket
+import time
+
+import aiohttp
+
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+from .const import RT_PORT
+
+_LOGGER = logging.getLogger(__name__)
+
+TIMEOUT = aiohttp.ClientTimeout(total=5)
+
+
+class TwinklyFxError(Exception):
+    """Talking to a Twinkly failed."""
+
+
+class TwinklyDevice:
+    """One Twinkly string."""
+
+    def __init__(self, hass: HomeAssistant, host: str) -> None:
+        self.host = host
+        self._session = async_get_clientsession(hass)
+        self._token: str | None = None
+        self._raw_token = b""
+        self._expires = 0.0
+        self.info: dict = {}
+        self.name = host
+        self.n = 0
+        self.bpl = 3
+        self.proto = 3
+        self.coords: list[dict] | None = None
+        self._ready = False
+
+    # ---------- HTTP ----------
+    async def _http(self, method: str, path: str, body=None, token: str | None = None):
+        headers = {"X-Auth-Token": token} if token else {}
+        try:
+            async with self._session.request(
+                method,
+                f"http://{self.host}/xled/v1/{path}",
+                json=body,
+                headers=headers,
+                timeout=TIMEOUT,
+            ) as resp:
+                status = resp.status
+                data = await resp.json(content_type=None) if status == 200 else None
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise TwinklyFxError(f"{self.host} {path}: {err}") from err
+        return status, data or {}
+
+    async def _login(self) -> None:
+        challenge = base64.b64encode(os.urandom(32)).decode()
+        status, data = await self._http("POST", "login", {"challenge": challenge})
+        if status != 200 or "authentication_token" not in data:
+            raise TwinklyFxError(f"{self.host}: login failed (HTTP {status})")
+        token = data["authentication_token"]
+        status, _ = await self._http(
+            "POST", "verify", {"challenge-response": data.get("challenge-response")}, token
+        )
+        if status != 200:
+            raise TwinklyFxError(f"{self.host}: verify failed (HTTP {status})")
+        self._token = token
+        self._raw_token = base64.b64decode(token)
+        self._expires = time.monotonic() + float(data.get("authentication_token_expires_in", 14400))
+
+    async def _req(self, method: str, path: str, body=None):
+        """Authenticated request; re-login once on 401 (the core Twinkly integration
+        logging in can invalidate our token)."""
+        for attempt in (1, 2):
+            if not self._token or time.monotonic() > self._expires - 60:
+                await self._login()
+            status, data = await self._http(method, path, body, self._token)
+            if status == 401 and attempt == 1:
+                self._token = None
+                continue
+            if status != 200:
+                raise TwinklyFxError(f"{self.host} {path}: HTTP {status}")
+            return data
+        raise TwinklyFxError(f"{self.host} {path}: unauthorized")
+
+    # ---------- setup ----------
+    async def async_prepare(self) -> None:
+        if self._ready:
+            await self._req("GET", "led/mode")  # cheap token check / refresh
+            return
+        status, info = await self._http("GET", "gestalt")
+        if status != 200:
+            raise TwinklyFxError(f"{self.host}: gestalt failed (HTTP {status})")
+        self.info = info
+        self.name = info.get("device_name", self.host)
+        self.n = int(info["number_of_led"])
+        self.bpl = int(info.get("bytes_per_led", 3))
+        # Gen2+ reports fw_family; Gen1 speaks the old v1 RT protocol (max 255 LEDs)
+        self.proto = 1 if "fw_family" not in info else 3
+        try:
+            layout = await self._req("GET", "led/layout/full")
+            coords = layout.get("coordinates") or []
+            self.coords = coords if len(coords) == self.n else None
+        except TwinklyFxError:
+            self.coords = None
+        _LOGGER.debug(
+            "%s @ %s: %s LEDs, RT v%s, layout=%s",
+            self.name, self.host, self.n, self.proto, "yes" if self.coords else "index",
+        )
+        self._ready = True
+
+    async def get_mode(self) -> str:
+        return (await self._req("GET", "led/mode")).get("mode", "movie")
+
+    async def set_mode(self, mode: str) -> None:
+        await self._req("POST", "led/mode", {"mode": mode})
+
+    # ---------- realtime ----------
+    def send(self, sock: socket.socket, pixels: list[tuple[int, int, int]]) -> None:
+        pad = b"\x00" * (self.bpl - 3)
+        frame = b"".join(bytes(p) + pad for p in pixels)
+        try:
+            if self.proto == 1:
+                sock.sendto(b"\x01" + self._raw_token + bytes([self.n]) + frame, (self.host, RT_PORT))
+            else:
+                for i in range(0, len(frame), 900):
+                    hdr = b"\x03" + self._raw_token + b"\x00\x00" + bytes([i // 900])
+                    sock.sendto(hdr + frame[i : i + 900], (self.host, RT_PORT))
+        except OSError as err:  # dropped frame; next one will follow
+            _LOGGER.debug("%s: frame send failed: %s", self.host, err)
