@@ -145,6 +145,7 @@ class TwinklyDevice:
         """Upload a looping movie and make it the one that plays in movie mode.
         Gen1 has a single movie slot (overwritten); Gen2+ adds it to the movie list."""
         payload = b"".join(frames)
+        was_off = (await self.get_mode()) == "off"
         await self.set_mode("off")
         if self.proto == 1:
             await self._post_bytes("led/movie/full", payload)
@@ -177,7 +178,8 @@ class TwinklyDevice:
                 movie_id = next((m["id"] for m in reversed(movies) if m.get("name") == name), None)
             if movie_id is not None:
                 await self._req("POST", "movies/current", {"id": movie_id})
-        await self.set_mode("movie")
+        if not was_off:  # a string that was off stays off
+            await self.set_mode("movie")
         _LOGGER.info("%s: uploaded movie '%s' (%s frames)", self.name, name, len(frames))
 
     async def get_mode(self) -> str:
