@@ -117,7 +117,7 @@ async def main():
 
     # 7. NFC sparkle takes over a dial session, then dialing again starts a new one
     [f.modes.clear() for f in fakes]
-    await fx.dial(hosts, 0.0, 5, True)
+    await fx.dial(hosts, 0.0, 5, True, [(255,0,0),(0,180,0),(255,215,0)])
     await asyncio.sleep(0.3)
     await fx.play(hosts, "sparkle_wave", 1.0, True)
     await asyncio.sleep(0.2)

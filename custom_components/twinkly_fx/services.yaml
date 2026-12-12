@@ -24,6 +24,10 @@ play:
       default: true
       selector:
         boolean:
+    palette:
+      example: "red, green, gold"
+      selector:
+        text:
 
 dial:
   target:
@@ -52,6 +56,10 @@ dial:
       default: true
       selector:
         boolean:
+    palette:
+      example: "red, green, gold"
+      selector:
+        text:
 
 stop:
 
@@ -68,3 +76,8 @@ upload_movie:
         select:
           options:
             - warm_twinkle
+    palette:
+      example: "red, green, gold"
+      selector:
+        text:
+

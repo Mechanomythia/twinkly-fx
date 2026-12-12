@@ -22,12 +22,14 @@ from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv, entity_registry as er
+from homeassistant.util import color as color_util
 
 from .const import (
     ATTR_DURATION,
     ATTR_EFFECT,
     ATTR_HOLD,
     ATTR_ONLY_IF_ON,
+    ATTR_PALETTE,
     ATTR_POSITION,
     DEFAULT_DURATION,
     DEFAULT_HOLD,
@@ -50,6 +52,7 @@ PLAY_SCHEMA = cv.make_entity_service_schema(
             vol.Coerce(float), vol.Range(min=1, max=60)
         ),
         vol.Optional(ATTR_ONLY_IF_ON, default=True): cv.boolean,
+        vol.Optional(ATTR_PALETTE): vol.Any(None, cv.string, list),
     }
 )
 
@@ -61,12 +64,16 @@ DIAL_SCHEMA = cv.make_entity_service_schema(
             vol.Coerce(float), vol.Range(min=0.5, max=60)
         ),
         vol.Optional(ATTR_ONLY_IF_ON, default=True): cv.boolean,
+        vol.Optional(ATTR_PALETTE): vol.Any(None, cv.string, list),
     }
 )
 
 
 UPLOAD_SCHEMA = cv.make_entity_service_schema(
-    {vol.Required("movie", default="warm_twinkle"): vol.In(list(MOVIES))}
+    {
+        vol.Required("movie", default="warm_twinkle"): vol.In(list(MOVIES)),
+        vol.Optional(ATTR_PALETTE): vol.Any(None, cv.string, list),
+    }
 )
 
 
@@ -84,6 +91,33 @@ def _heights(devs: list[TwinklyDevice]) -> dict[str, list[float]]:
         )
         for d in devs
     }
+
+
+def _palette(value) -> list[tuple[int, int, int]] | None:
+    """'red, #ffaa00, 0 128 0' or a list of those -> RGB tuples. Empty -> None."""
+    if value is None:
+        return None
+    items = value if isinstance(value, list) else str(value).replace(";", ",").split(",")
+    out = []
+    for item in items:
+        if isinstance(item, (list, tuple)) and len(item) == 3:
+            out.append(tuple(max(0, min(255, int(c))) for c in item))
+            continue
+        name = str(item).strip()
+        if not name or name.lower() in ("unknown", "unavailable"):
+            continue
+        if name.startswith("#") and len(name) == 7:
+            out.append(tuple(int(name[i : i + 2], 16) for i in (1, 3, 5)))
+            continue
+        parts = name.split()
+        if len(parts) == 3 and all(p.isdigit() for p in parts):
+            out.append(tuple(max(0, min(255, int(p))) for p in parts))
+            continue
+        try:
+            out.append(tuple(color_util.color_name_to_rgb(name.lower())))
+        except ValueError as err:
+            raise ServiceValidationError(f"Unknown colour '{name}'") from err
+    return out or None
 
 
 def _angles(devs: list[TwinklyDevice]) -> dict[str, list[float] | None]:
@@ -151,12 +185,16 @@ class FxRunner:
             self.devices[host] = TwinklyDevice(self.hass, host)
         return self.devices[host]
 
-    async def play(self, hosts: list[str], effect: str, duration: float, only_if_on: bool) -> None:
+    async def play(
+        self, hosts: list[str], effect: str, duration: float, only_if_on: bool, palette=None
+    ) -> None:
         await self._start(
-            hosts, only_if_on, lambda devs: EFFECTS[effect](_heights(devs), duration), effect
+            hosts, only_if_on, lambda devs: EFFECTS[effect](_heights(devs), duration, palette), effect
         )
 
-    async def dial(self, hosts: list[str], position: float, hold: float, only_if_on: bool) -> None:
+    async def dial(
+        self, hosts: list[str], position: float, hold: float, only_if_on: bool, palette=None
+    ) -> None:
         """Point the swoosh at `position` (turns). While a dial session runs this
         only updates the shared state: no HTTP, so it can be called many times a
         second. Starts a session (realtime mode) when none is running."""
@@ -174,7 +212,7 @@ class FxRunner:
         await self._start(
             hosts,
             only_if_on,
-            lambda devs: DialSwoosh(_heights(devs), _angles(devs), st, loop.time),
+            lambda devs: DialSwoosh(_heights(devs), _angles(devs), st, loop.time, palette),
             "dial",
         )
         if self.task is None or self.task.done() or self.fx is None or getattr(self.fx, "state", None) is not st:
@@ -220,14 +258,14 @@ class FxRunner:
                 self._run(active, self.fx, name), f"{DOMAIN}_{name}"
             )
 
-    async def upload_movie(self, hosts: list[str], movie: str) -> None:
+    async def upload_movie(self, hosts: list[str], movie: str, palette=None) -> None:
         """Render a looping effect and store it on the strings as their movie."""
         await self.stop()
         devs = [self._device(h) for h in hosts]
         try:
             await asyncio.gather(*(d.async_prepare() for d in devs))
             name, cls = MOVIES[movie]
-            fx = cls(_heights(devs))
+            fx = cls(_heights(devs), 0.0, palette)
             n_frames = round(fx.loop * FPS)
 
             def render_all() -> dict[str, list[bytes]]:
@@ -295,7 +333,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if not hosts:
             raise ServiceValidationError("No Twinkly lights in the target")
         await runner.play(
-            hosts, call.data[ATTR_EFFECT], call.data[ATTR_DURATION], call.data[ATTR_ONLY_IF_ON]
+            hosts, call.data[ATTR_EFFECT], call.data[ATTR_DURATION], call.data[ATTR_ONLY_IF_ON],
+            _palette(call.data.get(ATTR_PALETTE)),
         )
 
     async def handle_dial(call: ServiceCall) -> None:
@@ -303,7 +342,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if not hosts:
             raise ServiceValidationError("No Twinkly lights in the target")
         await runner.dial(
-            hosts, call.data[ATTR_POSITION], call.data[ATTR_HOLD], call.data[ATTR_ONLY_IF_ON]
+            hosts, call.data[ATTR_POSITION], call.data[ATTR_HOLD], call.data[ATTR_ONLY_IF_ON],
+            _palette(call.data.get(ATTR_PALETTE)),
         )
 
     async def handle_stop(call: ServiceCall) -> None:
@@ -313,7 +353,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hosts = _hosts_for(hass, _target_entities(hass, call))
         if not hosts:
             raise ServiceValidationError("No Twinkly lights in the target")
-        await runner.upload_movie(hosts, call.data["movie"])
+        await runner.upload_movie(hosts, call.data["movie"], _palette(call.data.get(ATTR_PALETTE)))
 
     hass.services.async_register(DOMAIN, SERVICE_PLAY, handle_play, schema=PLAY_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_DIAL, handle_dial, schema=DIAL_SCHEMA)

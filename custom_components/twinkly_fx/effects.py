@@ -29,9 +29,15 @@ class WarmTwinkle:
     loop = 20.0  # seconds; 500 frames at 25 fps (Gen1 holds max ~719)
     fps = 25
 
-    def __init__(self, heights: dict[str, list[float]], duration: float = 0.0) -> None:
+    def __init__(
+        self,
+        heights: dict[str, list[float]],
+        duration: float = 0.0,
+        palette: list[tuple[int, int, int]] | None = None,
+    ) -> None:
         self.heights = heights
         self.duration = duration
+        self.palette = list(palette or [WARM])
         self.params: dict[str, list[tuple]] = {}
         for key, hs in heights.items():
             # deterministic per string, so the movie and the live effect match
@@ -41,18 +47,20 @@ class WarmTwinkle:
                 phase = rng.uniform(0, TAU)
                 cycles = rng.randint(5, 13)          # whole cycles per loop -> seamless
                 glints = [rng.uniform(0, self.loop) for _ in range(rng.choice((0, 1, 1, 2)))]
-                p.append((phase, cycles, glints))
+                col = self.palette[rng.randrange(len(self.palette))]
+                glint = GLINT if col == WARM else tuple(c + (255 - c) * 0.55 for c in col)  # toward white
+                p.append((phase, cycles, glints, col, glint))
             self.params[key] = p
 
     def base(self, key: str, i: int, t: float) -> tuple[float, float, float]:
-        phase, cycles, glints = self.params[key][i]
+        phase, cycles, glints, col, glint = self.params[key][i]
         b = 0.30 + 0.12 * math.sin(phase + TAU * cycles * t / self.loop)
-        r, g, bl = WARM[0] * b, WARM[1] * b, WARM[2] * b
+        r, g, bl = col[0] * b, col[1] * b, col[2] * b
         for gt in glints:
             dt = (t - gt) % self.loop            # wraps around the loop end
             if dt < 0.6:
                 s = 0.55 * math.exp(-dt / 0.15)
-                r, g, bl = r + GLINT[0] * s, g + GLINT[1] * s, bl + GLINT[2] * s
+                r, g, bl = r + glint[0] * s, g + glint[1] * s, bl + glint[2] * s
         return r, g, bl
 
     def done(self, t: float) -> bool:
@@ -68,8 +76,8 @@ class WarmTwinkle:
 class SparkleWave(WarmTwinkle):
     """Warm twinkle base with a sparkle wave rolling up the whole tree."""
 
-    def __init__(self, heights: dict[str, list[float]], duration: float) -> None:
-        super().__init__(heights, duration)
+    def __init__(self, heights: dict[str, list[float]], duration: float, palette=None) -> None:
+        super().__init__(heights, duration, palette)
         self.spark = {k: [0.0] * len(hs) for k, hs in heights.items()}
         self.wave_start = 0.6
         self.wave_len = min(2.5, max(1.0, duration * 0.4))
@@ -144,8 +152,9 @@ class DialSwoosh(WarmTwinkle):
         angles: dict[str, list[float] | None],
         state: DialState,
         clock,
+        palette=None,
     ) -> None:
-        super().__init__(heights, 0.0)
+        super().__init__(heights, 0.0, palette)
         self.state = state
         self.clock = clock
         self.phases = {

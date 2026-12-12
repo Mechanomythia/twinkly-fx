@@ -26,6 +26,10 @@
         "only_if_on": {
           "name": "Only if on",
           "description": "Skip lights that are currently off."
+        },
+        "palette": {
+          "name": "Palette",
+          "description": "Base colours, comma separated: names (red, gold), hex (#ffaa00) or 'r g b'. Each LED gets one colour and keeps the subtle twinkle. Empty: warm yellow."
         }
       }
     },
@@ -44,6 +48,10 @@
         "only_if_on": {
           "name": "Only if on",
           "description": "Skip lights that are currently off."
+        },
+        "palette": {
+          "name": "Palette",
+          "description": "Base colours, comma separated: names (red, gold), hex (#ffaa00) or 'r g b'. Each LED gets one colour and keeps the subtle twinkle. Empty: warm yellow."
         }
       }
     },
@@ -58,6 +66,10 @@
         "movie": {
           "name": "Movie",
           "description": "Which looping effect to upload."
+        },
+        "palette": {
+          "name": "Palette",
+          "description": "Base colours, comma separated: names (red, gold), hex (#ffaa00) or 'r g b'. Each LED gets one colour and keeps the subtle twinkle. Empty: warm yellow."
         }
       }
     }

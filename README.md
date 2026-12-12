@@ -41,6 +41,13 @@ HTTP. The head follows on a critically damped spring, so sparse updates still lo
 and it lands exactly on the position; the tail grows with speed. Uses the angle around the
 trunk from the 3D layout; strings without a layout use height instead.
 
+## Palette
+
+`play`, `dial` and `upload_movie` take an optional `palette`: base colours, comma separated
+(`"red, green, gold"`, `"#c81e1e, #1e8c3c"` or `"255 0 0"`). Each LED gets one colour and keeps
+the subtle warm-twinkle breathing and glints. Without it the base is warm yellow. Use the same
+palette as the tree's own movie so the hand-back after an effect is seamless.
+
 `twinkly_fx.stop` ends the running effect and restores the previous mode.
 Calling `play` again during an effect takes over without flashing back in between.
 
