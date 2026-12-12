@@ -3,6 +3,8 @@
 Service twinkly_fx.play streams an effect to the targeted Twinkly lights, then
 restores each light's previous mode. A new play while one runs takes over
 seamlessly (no restore in between); twinkly_fx.stop ends it early.
+Service twinkly_fx.dial points a swoosh at a dial position; repeated calls only
+move the target of the running session.
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import logging
+import math
 import socket
 
 import voluptuous as vol
@@ -23,16 +26,20 @@ from homeassistant.helpers import config_validation as cv, entity_registry as er
 from .const import (
     ATTR_DURATION,
     ATTR_EFFECT,
+    ATTR_HOLD,
     ATTR_ONLY_IF_ON,
+    ATTR_POSITION,
     DEFAULT_DURATION,
+    DEFAULT_HOLD,
     DOMAIN,
     FPS,
+    SERVICE_DIAL,
     SERVICE_PLAY,
     SERVICE_STOP,
     SERVICE_UPLOAD_MOVIE,
 )
 from .device import TwinklyDevice, TwinklyFxError
-from .effects import EFFECTS, MOVIES
+from .effects import EFFECTS, MOVIES, DialState, DialSwoosh
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -41,6 +48,17 @@ PLAY_SCHEMA = cv.make_entity_service_schema(
         vol.Required(ATTR_EFFECT, default="sparkle_wave"): vol.In(list(EFFECTS)),
         vol.Optional(ATTR_DURATION, default=DEFAULT_DURATION): vol.All(
             vol.Coerce(float), vol.Range(min=1, max=60)
+        ),
+        vol.Optional(ATTR_ONLY_IF_ON, default=True): cv.boolean,
+    }
+)
+
+
+DIAL_SCHEMA = cv.make_entity_service_schema(
+    {
+        vol.Required(ATTR_POSITION): vol.Coerce(float),
+        vol.Optional(ATTR_HOLD, default=DEFAULT_HOLD): vol.All(
+            vol.Coerce(float), vol.Range(min=0.5, max=60)
         ),
         vol.Optional(ATTR_ONLY_IF_ON, default=True): cv.boolean,
     }
@@ -63,6 +81,26 @@ def _heights(devs: list[TwinklyDevice]) -> dict[str, list[float]]:
             [(c.get("y", 0) - y_min) / span for c in d.coords]
             if d.coords
             else [i / d.n for i in range(d.n)]
+        )
+        for d in devs
+    }
+
+
+def _angles(devs: list[TwinklyDevice]) -> dict[str, list[float] | None]:
+    """Per-string LED angle around the trunk, 0..1 turns (layout x/z around the
+    centre of all mapped LEDs). None for strings without a layout."""
+    pts = [(c.get("x", 0), c.get("z", 0)) for d in devs if d.coords for c in d.coords]
+    if not pts:
+        return {d.host: None for d in devs}
+    cx = sum(p[0] for p in pts) / len(pts)
+    cz = sum(p[1] for p in pts) / len(pts)
+    if max(abs(p[0] - cx) + abs(p[1] - cz) for p in pts) < 1e-6:
+        return {d.host: None for d in devs}   # flat 2D layout: no angle to use
+    return {
+        d.host: (
+            [(math.atan2(c.get("z", 0) - cz, c.get("x", 0) - cx) / math.tau) % 1.0 for c in d.coords]
+            if d.coords
+            else None
         )
         for d in devs
     }
@@ -103,6 +141,9 @@ class FxRunner:
         self.devices: dict[str, TwinklyDevice] = {}
         self.saved_modes: dict[str, str] = {}
         self.task: asyncio.Task | None = None
+        self.fx = None
+        self.dial_state: DialState | None = None
+        self._lock = asyncio.Lock()
         self._superseded = False
 
     def _device(self, host: str) -> TwinklyDevice:
@@ -111,40 +152,73 @@ class FxRunner:
         return self.devices[host]
 
     async def play(self, hosts: list[str], effect: str, duration: float, only_if_on: bool) -> None:
-        devs = [self._device(h) for h in hosts]
-        try:
-            await asyncio.gather(*(d.async_prepare() for d in devs))
-        except TwinklyFxError as err:
-            raise HomeAssistantError(str(err)) from err
-
-        # take over a running effect without restoring in between
-        if self.task and not self.task.done():
-            self._superseded = True
-            self.task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self.task
-            self._superseded = False
-            # strings that were in the old effect but not in this one: restore now
-            for host in [h for h in self.saved_modes if h not in hosts]:
-                await self._restore_one(host)
-
-        active: list[TwinklyDevice] = []
-        for d in devs:
-            if d.host not in self.saved_modes:
-                mode = await d.get_mode()
-                if mode == "rt":
-                    mode = "movie"
-                if only_if_on and mode == "off":
-                    _LOGGER.debug("%s is off, skipping", d.name)
-                    continue
-                self.saved_modes[d.host] = mode
-            active.append(d)
-        if not active:
-            return
-
-        self.task = self.hass.async_create_background_task(
-            self._run(active, effect, duration), f"{DOMAIN}_{effect}"
+        await self._start(
+            hosts, only_if_on, lambda devs: EFFECTS[effect](_heights(devs), duration), effect
         )
+
+    async def dial(self, hosts: list[str], position: float, hold: float, only_if_on: bool) -> None:
+        """Point the swoosh at `position` (turns). While a dial session runs this
+        only updates the shared state: no HTTP, so it can be called many times a
+        second. Starts a session (realtime mode) when none is running."""
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        st = self.dial_state
+        if st and st.hosts == tuple(hosts):
+            if not st.ended:
+                st.update(position, hold, now)
+                return
+            if now < st.dormant_until:   # strings were off a moment ago
+                return
+        st = DialState(hosts, position, hold, now)
+        self.dial_state = st
+        await self._start(
+            hosts,
+            only_if_on,
+            lambda devs: DialSwoosh(_heights(devs), _angles(devs), st, loop.time),
+            "dial",
+        )
+        if self.task is None or self.task.done() or self.fx is None or getattr(self.fx, "state", None) is not st:
+            st.ended = True                 # nothing to stream to (all off)
+            st.dormant_until = now + 2.0
+
+    async def _start(self, hosts: list[str], only_if_on: bool, make_fx, name: str) -> None:
+        async with self._lock:
+            devs = [self._device(h) for h in hosts]
+            try:
+                await asyncio.gather(*(d.async_prepare() for d in devs))
+            except TwinklyFxError as err:
+                raise HomeAssistantError(str(err)) from err
+
+            # take over a running effect without restoring in between
+            if self.task and not self.task.done():
+                self._superseded = True
+                self.task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self.task
+                self._superseded = False
+                # strings that were in the old effect but not in this one: restore now
+                for host in [h for h in self.saved_modes if h not in hosts]:
+                    await self._restore_one(host)
+
+            active: list[TwinklyDevice] = []
+            for d in devs:
+                if d.host not in self.saved_modes:
+                    mode = await d.get_mode()
+                    if mode == "rt":
+                        mode = "movie"
+                    if only_if_on and mode == "off":
+                        _LOGGER.debug("%s is off, skipping", d.name)
+                        continue
+                    self.saved_modes[d.host] = mode
+                active.append(d)
+            if not active:
+                self.fx = None
+                return
+
+            self.fx = make_fx(active)
+            self.task = self.hass.async_create_background_task(
+                self._run(active, self.fx, name), f"{DOMAIN}_{name}"
+            )
 
     async def upload_movie(self, hosts: list[str], movie: str) -> None:
         """Render a looping effect and store it on the strings as their movie."""
@@ -177,28 +251,29 @@ class FxRunner:
             with suppress(asyncio.CancelledError):
                 await self.task
 
-    async def _run(self, devs: list[TwinklyDevice], effect: str, duration: float) -> None:
+    async def _run(self, devs: list[TwinklyDevice], fx, name: str) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setblocking(False)
         try:
             for d in devs:
                 await d.set_mode("rt")
 
-            heights = _heights(devs)
-            fx = EFFECTS[effect](heights, duration)
-
+            fps = getattr(fx, "fps", FPS)
             loop = asyncio.get_running_loop()
             start, frame = loop.time(), 0
-            while (t := loop.time() - start) < duration:
+            while not fx.done(t := loop.time() - start):
                 frames = fx.render(t)
                 for d in devs:
                     d.send(sock, frames[d.host])
                 frame += 1
-                await asyncio.sleep(max(0.0, start + frame / FPS - loop.time()))
+                await asyncio.sleep(max(0.0, start + frame / fps - loop.time()))
         except TwinklyFxError as err:
-            _LOGGER.warning("Effect %s failed: %s", effect, err)
+            _LOGGER.warning("Effect %s failed: %s", name, err)
         finally:
             sock.close()
+            state = getattr(fx, "state", None)
+            if state is not None:
+                state.ended = True
             if not self._superseded:
                 for host in list(self.saved_modes):
                     await self._restore_one(host)
@@ -223,6 +298,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hosts, call.data[ATTR_EFFECT], call.data[ATTR_DURATION], call.data[ATTR_ONLY_IF_ON]
         )
 
+    async def handle_dial(call: ServiceCall) -> None:
+        hosts = _hosts_for(hass, _target_entities(hass, call))
+        if not hosts:
+            raise ServiceValidationError("No Twinkly lights in the target")
+        await runner.dial(
+            hosts, call.data[ATTR_POSITION], call.data[ATTR_HOLD], call.data[ATTR_ONLY_IF_ON]
+        )
+
     async def handle_stop(call: ServiceCall) -> None:
         await runner.stop()
 
@@ -233,6 +316,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await runner.upload_movie(hosts, call.data["movie"])
 
     hass.services.async_register(DOMAIN, SERVICE_PLAY, handle_play, schema=PLAY_SCHEMA)
+    hass.services.async_register(DOMAIN, SERVICE_DIAL, handle_dial, schema=DIAL_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_STOP, handle_stop)
     hass.services.async_register(DOMAIN, SERVICE_UPLOAD_MOVIE, handle_upload, schema=UPLOAD_SCHEMA)
     return True
@@ -241,6 +325,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await entry.runtime_data.stop()
     hass.services.async_remove(DOMAIN, SERVICE_PLAY)
+    hass.services.async_remove(DOMAIN, SERVICE_DIAL)
     hass.services.async_remove(DOMAIN, SERVICE_STOP)
     hass.services.async_remove(DOMAIN, SERVICE_UPLOAD_MOVIE)
     return True

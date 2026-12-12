@@ -25,6 +25,34 @@ play:
       selector:
         boolean:
 
+dial:
+  target:
+    entity:
+      integration: twinkly
+      domain: light
+  fields:
+    position:
+      required: true
+      example: 0.25
+      selector:
+        number:
+          min: -1000
+          max: 1000
+          step: 0.01
+          mode: box
+    hold:
+      default: 4
+      selector:
+        number:
+          min: 0.5
+          max: 60
+          step: 0.5
+          unit_of_measurement: s
+    only_if_on:
+      default: true
+      selector:
+        boolean:
+
 stop:
 
 upload_movie:

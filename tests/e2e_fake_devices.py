@@ -101,6 +101,29 @@ async def main():
     [f.modes.clear() for f in fakes]
     await fx.upload_movie([f.ip for f in fakes], "warm_twinkle")
     for f in fakes: print(f"run5 {f.ip}: uploads={f.uploads} modes={f.modes} final={f.mode}")
+    # 6. dial: first call starts a session, later calls only move it (no HTTP)
+    [f.modes.clear() for f in fakes]
+    for f in fakes: f.frames = 0
+    hosts = [f.ip for f in fakes]
+    await fx.dial(hosts, 0.0, 0.8, True)
+    task = fx.task
+    for i in range(1, 11):
+        await asyncio.sleep(0.05)
+        await fx.dial(hosts, i * 0.1, 0.8, True)
+    same = fx.task is task
+    await fx.task
+    print(f"run6 dial: same_session={same} head={fx.fx.head:.2f} target={fx.fx.state.target:.2f}")
+    for f in fakes: print(f"run6 {f.ip}: frames={f.frames} bad={f.bad} modes={f.modes} final={f.mode}")
+
+    # 7. NFC sparkle takes over a dial session, then dialing again starts a new one
+    [f.modes.clear() for f in fakes]
+    await fx.dial(hosts, 0.0, 5, True)
+    await asyncio.sleep(0.3)
+    await fx.play(hosts, "sparkle_wave", 1.0, True)
+    await asyncio.sleep(0.2)
+    await fx.dial(hosts, 0.5, 0.5, True)
+    await fx.task
+    for f in fakes: print(f"run7 {f.ip}: modes={f.modes} final={f.mode}")
     await sess.close(); await hass.async_stop()
 
 asyncio.run(main())

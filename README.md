@@ -23,6 +23,24 @@ data:
   only_if_on: true   # skip strings that are off
 ```
 
+## Dial swoosh
+
+```yaml
+action: twinkly_fx.dial
+target:
+  entity_id: [light.gen1, light.gen2]
+data:
+  position: 0.25   # turns: 1.0 = one lap around the tree, keeps counting past 1
+  hold: 4          # seconds after the last call before it fades out
+```
+
+A comet of light that swooshes around the tree to the given position and stays there.
+Call it as often as the input changes (an M5 Dial sends up to 20 calls/s): the first call
+switches the strings to realtime mode, later calls only move the target, so they cost no
+HTTP. The head follows on a critically damped spring, so sparse updates still look smooth
+and it lands exactly on the position; the tail grows with speed. Uses the angle around the
+trunk from the 3D layout; strings without a layout use height instead.
+
 `twinkly_fx.stop` ends the running effect and restores the previous mode.
 Calling `play` again during an effect takes over without flashing back in between.
 

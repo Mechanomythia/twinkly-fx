@@ -27,9 +27,11 @@ class WarmTwinkle:
     """Subtle warm-yellow twinkle with occasional golden glints. Seamless loop."""
 
     loop = 20.0  # seconds; 500 frames at 25 fps (Gen1 holds max ~719)
+    fps = 25
 
     def __init__(self, heights: dict[str, list[float]], duration: float = 0.0) -> None:
         self.heights = heights
+        self.duration = duration
         self.params: dict[str, list[tuple]] = {}
         for key, hs in heights.items():
             # deterministic per string, so the movie and the live effect match
@@ -52,6 +54,9 @@ class WarmTwinkle:
                 s = 0.55 * math.exp(-dt / 0.15)
                 r, g, bl = r + GLINT[0] * s, g + GLINT[1] * s, bl + GLINT[2] * s
         return r, g, bl
+
+    def done(self, t: float) -> bool:
+        return t >= self.duration
 
     def render(self, t: float) -> dict[str, list[tuple[int, int, int]]]:
         return {
@@ -89,6 +94,132 @@ class SparkleWave(WarmTwinkle):
                 else:
                     sp[i] = 0.0
                 px.append((_clamp(r), _clamp(g), _clamp(bl)))
+            out[key] = px
+        return out
+
+
+class DialState:
+    """Shared between the twinkly_fx.dial service and the running DialSwoosh.
+
+    `target` is the dial position in turns (unbounded: 1.0 = one full lap around
+    the tree, 2.0 = two laps). Updating it is all a dial call does while the
+    effect runs, so updates cost no HTTP at all.
+    """
+
+    def __init__(self, hosts: list[str], position: float, hold: float, now: float) -> None:
+        self.hosts = tuple(hosts)
+        self.target = position
+        self.hold = hold
+        self.touched = now
+        self.ended = False
+        self.dormant_until = 0.0   # strings were off: ignore calls until then
+
+    def update(self, position: float, hold: float, now: float) -> None:
+        self.target = position
+        self.hold = hold
+        self.touched = now
+
+
+SWOOSH_HEAD = (255, 236, 190)  # white-gold head
+SWOOSH_TAIL = (255, 120, 20)   # amber tail
+TWIST = 0.12                   # turns of twist bottom→top, makes the ribbon a swirl
+
+
+class DialSwoosh(WarmTwinkle):
+    """A comet that follows a dial around the tree.
+
+    The head chases DialState.target on a critically damped spring, so sparse
+    updates still give a smooth swoosh that lands exactly on the dial position.
+    Its tail grows with speed. Strings with a 3D layout use the angle around the
+    trunk; strings without one fall back to height (the swoosh climbs and wraps).
+    Fades out `hold` seconds after the last update, then ends.
+    """
+
+    fps = 30
+    OMEGA = 11.0  # spring stiffness (rad/s): higher = snappier
+
+    def __init__(
+        self,
+        heights: dict[str, list[float]],
+        angles: dict[str, list[float] | None],
+        state: DialState,
+        clock,
+    ) -> None:
+        super().__init__(heights, 0.0)
+        self.state = state
+        self.clock = clock
+        self.phases = {
+            k: [
+                (a if a is not None else h) + TWIST * h
+                for a, h in zip(angles.get(k) or [None] * len(hs), hs)
+            ]
+            for k, hs in heights.items()
+        }
+        self.head = state.target
+        self.vel = 0.0
+        self.dir = 1.0
+        self.env = 0.0
+        self.last_t = 0.0
+        self.spark = {k: [0.0] * len(hs) for k, hs in heights.items()}
+
+    def _idle(self) -> float:
+        return self.clock() - self.state.touched
+
+    def done(self, t: float) -> bool:
+        return self._idle() > self.state.hold and self.env < 0.01
+
+    def _step(self, t: float) -> None:
+        dt = min(0.1, max(0.0, t - self.last_t))
+        self.last_t = t
+        # critically damped spring, sub-stepped for stability
+        n = max(1, int(dt / 0.005))
+        h = dt / n
+        w = self.OMEGA
+        for _ in range(n):
+            acc = w * w * (self.state.target - self.head) - 2 * w * self.vel
+            self.vel += acc * h
+            self.head += self.vel * h
+        if abs(self.vel) > 0.02:
+            self.dir = 1.0 if self.vel > 0 else -1.0
+        want = 1.0 if self._idle() < self.state.hold else 0.0
+        rate = 8.0 if want > self.env else 2.0   # quick in, softer fade out
+        self.env += (want - self.env) * min(1.0, rate * dt)
+
+    def render(self, t: float) -> dict[str, list[tuple[int, int, int]]]:
+        self._step(t)
+        env, head, d = self.env, self.head, self.dir
+        speed = abs(self.vel)
+        tail_len = 0.035 + min(0.45, speed * 0.2)
+        tail_gain = min(1.0, 0.25 + speed * 1.2)
+        spawn = min(0.5, speed * 0.12)
+        dim = 1.0 - 0.45 * env                       # let the swoosh pop
+        out = {}
+        for key, phases in self.phases.items():
+            sp, px = self.spark[key], []
+            for i, ph in enumerate(phases):
+                r, g, b = self.base(key, i, t)
+                r, g, b = r * dim, g * dim, b * dim
+                if env > 0.005:
+                    delta = (ph - head + 0.5) % 1.0 - 0.5   # signed, in turns
+                    glow = math.exp(-((delta / 0.045) ** 2))
+                    behind = -delta * d
+                    tail = math.exp(-behind / tail_len) * tail_gain if behind > 0 else 0.0
+                    total = glow + 0.8 * tail
+                    if total > 0.003:
+                        mix = glow / (glow + tail + 1e-9)
+                        i_ = env * min(1.3, total)
+                        r += i_ * (SWOOSH_TAIL[0] + (SWOOSH_HEAD[0] - SWOOSH_TAIL[0]) * mix)
+                        g += i_ * (SWOOSH_TAIL[1] + (SWOOSH_HEAD[1] - SWOOSH_TAIL[1]) * mix)
+                        b += i_ * (SWOOSH_TAIL[2] + (SWOOSH_HEAD[2] - SWOOSH_TAIL[2]) * mix)
+                        if random.random() < glow * spawn * env:
+                            sp[i] = 1.0
+                if sp[i] > 0.02:
+                    s = sp[i]
+                    r, g, b = r + SPARK[0] * s, g + SPARK[1] * s, b + SPARK[2] * s
+                    sp[i] *= 0.84
+                else:
+                    sp[i] = 0.0
+                px.append((_clamp(r), _clamp(g), _clamp(b)))
             out[key] = px
         return out
 

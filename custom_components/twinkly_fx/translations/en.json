@@ -29,6 +29,24 @@
         }
       }
     },
+    "dial": {
+      "name": "Dial swoosh",
+      "description": "Sends a swoosh of light around the tree to a dial position. Call it repeatedly while the dial turns: the first call starts the effect, later calls only move it. Fades out and restores the lights after the hold time.",
+      "fields": {
+        "position": {
+          "name": "Position",
+          "description": "Dial position in turns. 1.0 is one full lap around the tree; values keep counting past 1 and below 0."
+        },
+        "hold": {
+          "name": "Hold",
+          "description": "Seconds after the last call before the swoosh fades out."
+        },
+        "only_if_on": {
+          "name": "Only if on",
+          "description": "Skip lights that are currently off."
+        }
+      }
+    },
     "stop": {
       "name": "Stop effect",
       "description": "Stops the running effect and restores the lights' previous mode."
