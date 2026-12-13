@@ -71,7 +71,7 @@ def _preview(hass: HomeAssistant) -> Preview:
 
 @callback
 def async_register(hass: HomeAssistant) -> None:
-    for cmd in (ws_info, ws_save, ws_delete, ws_preview, ws_control, ws_pulse, ws_broadcast, ws_bench, ws_layout):
+    for cmd in (ws_info, ws_save, ws_delete, ws_preview, ws_control, ws_pulse, ws_broadcast, ws_bench, ws_layout, ws_fake):
         websocket_api.async_register_command(hass, cmd)
 
 
@@ -125,6 +125,7 @@ async def ws_delete(hass, connection, msg) -> None:
 @websocket_api.websocket_command({
     vol.Required("type"): "twinkly_fx/preview",
     vol.Required("source"): vol.All(str, vol.Length(max=50000)),
+    vol.Optional("fakes", default={}): {str: vol.Coerce(float)},
     vol.Optional("bindings", default={}): BINDINGS_SCHEMA,
     vol.Optional("controls", default={}): dict,
     vol.Optional("entity_id"): [str],
@@ -144,6 +145,7 @@ async def ws_preview(hass, connection, msg) -> None:
         return
     _, maps = await runner.maps_for(hosts)
     binds = Bindings(hass, msg["bindings"])
+    binds.overrides = dict(msg["fakes"])
     pv.bindings = binds
     msg_id = msg["id"]
 
@@ -221,6 +223,7 @@ async def ws_pulse(hass, connection, msg) -> None:
 @websocket_api.websocket_command({
     vol.Required("type"): "twinkly_fx/broadcast",
     vol.Required("on"): bool,
+    vol.Optional("fakes", default={}): {str: vol.Coerce(float)},
     vol.Optional("source"): vol.All(str, vol.Length(max=50000)),
     vol.Optional("bindings", default={}): BINDINGS_SCHEMA,
     vol.Optional("controls", default={}): dict,
@@ -241,7 +244,7 @@ async def ws_broadcast(hass, connection, msg) -> None:
     try:
         await runner.play_pattern(
             hosts, msg["source"], msg["bindings"], 0, msg["only_if_on"],
-            controls=msg["controls"],
+            controls=msg["controls"], fakes=msg["fakes"],
         )
     except Exception as err:  # noqa: BLE001 - shown in the panel
         connection.send_error(msg["id"], "pattern_failed", str(err))
@@ -317,3 +320,28 @@ async def ws_layout(hass, connection, msg) -> None:
                 row[path] = str(err)
         out.append(row)
     connection.send_result(msg["id"], out)
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "twinkly_fx/fake",
+    vol.Required("name"): str,
+    vol.Optional("value"): vol.Any(None, vol.Coerce(float)),
+    vol.Optional("live", default=False): bool,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_fake(hass, connection, msg) -> None:
+    """Fake a binding's value (None = back to the real entity) in the preview,
+    and on the tree when `live`."""
+    targets = [_preview(hass).bindings]
+    runner = _runner(hass)
+    if msg["live"]:
+        targets.append(runner.bindings)
+    for b in targets:
+        if b is None:
+            continue
+        if msg.get("value") is None:
+            b.overrides.pop(msg["name"], None)
+        else:
+            b.overrides[msg["name"]] = msg["value"]
+    connection.send_result(msg["id"])

@@ -108,7 +108,7 @@ class TwinklyFxPanel extends HTMLElement {
           <h3>Home Assistant bindings</h3>
           <table id="binds"></table>
           <div class="row"><button id="addb">+ Binding</button>
-            <span class="hint">Pulse (s) empty = the state as a number. Set it to fade 1→0 on each change.</span></div>
+            <span class="hint">Pulse (s) empty = the state as a number; set = fades 1→0 on each change. Fake = test value; a row without an entity is a fake-only variable.</span></div>
           <datalist id="ents"></datalist>
         </div>
       </div>`;
@@ -135,7 +135,7 @@ class TwinklyFxPanel extends HTMLElement {
     $("new").onclick = () => this._open({ id: null, name: "New pattern", source: TEMPLATE, bindings: {}, controls: {} });
     $("del").onclick = () => this._delete();
     $("shows").onclick = () => this._openShows();
-    $("addb").onclick = () => { this._bindRows().push(["", "", "", ""]); this._renderBinds(this._bindRows()); };
+    $("addb").onclick = () => { const rows = this._bindRows(); rows.push(["", "", "", "", ""]); this._renderBinds(rows); };
     this._canvas();
     const info = await this.hass.callWS({ type: "twinkly_fx/info" });
     this._patterns = info.patterns;
@@ -213,10 +213,17 @@ class TwinklyFxPanel extends HTMLElement {
   // ---------- bindings
   _toRows(b) {
     return Object.entries(b).map(([k, v]) => typeof v === "string"
-      ? [k, v, "", ""] : [k, v.entity || "", v.pulse != null ? String(v.pulse) : "", v.to || ""]);
+      ? [k, v, "", "", ""] : [k, v.entity || "", v.pulse != null ? String(v.pulse) : "", v.to || "", ""]);
   }
   _bindRows() {
     return [...this.$("binds").querySelectorAll("tr.b")].map((tr) => [...tr.querySelectorAll("input")].map((i) => i.value.trim()));
+  }
+  _fakes() {
+    const out = {};
+    for (const [name, , , , fake] of this._bindRows()) {
+      if (name && fake !== "" && fake != null && !isNaN(parseFloat(fake))) out[name] = parseFloat(fake);
+    }
+    return out;
   }
   _readBinds() {
     const out = {};
@@ -229,7 +236,7 @@ class TwinklyFxPanel extends HTMLElement {
   }
   _renderBinds(rows) {
     const t = this.$("binds");
-    t.innerHTML = `<tr style="opacity:.6;font-size:11px"><td>name</td><td>entity</td><td>pulse s</td><td>to</td><td></td><td></td></tr>`;
+    t.innerHTML = `<tr style="opacity:.6;font-size:11px"><td>name</td><td>entity</td><td>pulse s</td><td>to</td><td>fake</td><td>value</td><td></td></tr>`;
     rows.forEach((r, idx) => {
       const tr = document.createElement("tr");
       tr.className = "b";
@@ -237,9 +244,17 @@ class TwinklyFxPanel extends HTMLElement {
         <td><input value="${r[1]}" list="ents" placeholder="sensor.…"></td>
         <td style="width:52px"><input value="${r[2]}" placeholder=""></td>
         <td style="width:46px"><input value="${r[3]}" placeholder="any"></td>
+        <td style="width:58px"><input class="fake" type="number" step="any" value="${r[4] || ""}" placeholder="real" title="Fake this value in the preview (and on the tree while broadcasting). Empty = the real entity."></td>
         <td class="val" data-n="${r[0]}">–</td>
         <td style="width:56px"></td>`;
       const act = tr.lastElementChild;
+      const fk = tr.querySelector("input.fake");
+      fk.oninput = () => {
+        const name = tr.querySelector("input").value.trim();
+        if (!name) return;
+        const v = fk.value === "" ? null : parseFloat(fk.value);
+        this.hass.callWS({ type: "twinkly_fx/fake", name, value: v, live: this._live });
+      };
       if (r[2]) {
         const b = document.createElement("button");
         b.textContent = "fire"; b.title = "Fire this pulse now";
@@ -283,7 +298,7 @@ class TwinklyFxPanel extends HTMLElement {
     this._map = null;
     this.$("stats").textContent = "compiling…";
     this._unsub = this.hass.connection.subscribeMessage((m) => this._onPreview(m), {
-      type: "twinkly_fx/preview", source: cur.source, bindings: cur.bindings, controls: cur.controls,
+      type: "twinkly_fx/preview", source: cur.source, bindings: cur.bindings, controls: cur.controls, fakes: this._fakes(),
       entity_id: [...this._chosen],
     });
     this._unsub.catch((e) => this._error(e.message || String(e)));
@@ -386,7 +401,7 @@ class TwinklyFxPanel extends HTMLElement {
     const cur = this._current();
     try {
       await this.hass.callWS(on
-        ? { type: "twinkly_fx/broadcast", on: true, source: cur.source, bindings: cur.bindings, controls: cur.controls, entity_id: [...this._chosen] }
+        ? { type: "twinkly_fx/broadcast", on: true, source: cur.source, bindings: cur.bindings, controls: cur.controls, fakes: this._fakes(), entity_id: [...this._chosen] }
         : { type: "twinkly_fx/broadcast", on: false });
     } catch (e) {
       this._live = false; this._liveBtn();

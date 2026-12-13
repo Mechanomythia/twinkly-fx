@@ -71,6 +71,7 @@ class Bindings:
                 }
             else:
                 self.plain[name] = (b["entity"], b.get("attribute"))
+        self.overrides: dict[str, float] = {}   # faked values (panel), win over the real ones
         self._unsub = None
         if self.pulses:
             self._unsub = async_track_state_change_event(
@@ -112,6 +113,7 @@ class Bindings:
         for name, p in self.pulses.items():
             dt = now - p["fired"]
             out[name] = max(0.0, 1.0 - dt / p["len"]) if dt >= 0 else 0.0
+        out.update(self.overrides)
         return out
 
     def close(self) -> None:

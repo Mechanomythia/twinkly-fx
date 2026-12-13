@@ -90,6 +90,16 @@ async def main():
     await fx.task
     for f in fakes: print(f"p6 {f.ip}: ended after {loop.time()-t0:.1f}s final mode={f.mode} last modes={f.modes[-3:]}")
 
+    # 6b. fakes override a real binding, and a fake-only variable works without an entity
+    hass.states.async_set("sensor.outdoor_temperature", "20")
+    await fx.play_pattern(hosts, SRC["Cold outside"], {"temp": "sensor.outdoor_temperature"}, 0, True, linger=0.5, fakes={"temp": -8})
+    await asyncio.sleep(1.5); faked = avg(fakes[1])
+    fx.bindings.overrides.pop("temp"); await asyncio.sleep(1.0); real = avg(fakes[1])
+    await fx.play_pattern(hosts, "export function render(i) { hsv(.6, 1, level) }", {}, 0, True, linger=0.5, fakes={"level": 0.5})
+    await asyncio.sleep(1.0)
+    print(f"p6b fake -8C avg={faked} (blue) -> real 20C avg={real} (amber); fake-only level=.5 -> {avg(fakes[1])} err={fx.live.pattern_error}")
+    fx.stop_pattern(); await fx.task
+
     # 7. engine speed (x86 here; the Green is slower)
     from twinkly_fx.pixelblaze import PixelblazeEngine
     eng = PixelblazeEngine()

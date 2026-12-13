@@ -308,12 +308,14 @@ class FxRunner:
     async def play_pattern(
         self, hosts: list[str], source: str, bindings: dict, duration: float, only_if_on: bool,
         palette=None, linger: float = DEFAULT_LINGER, controls: dict | None = None,
+        fakes: dict[str, float] | None = None,
     ) -> None:
         """Run a Pixelblaze pattern as the base layer of the live tree. It is compiled
         (and its controls set) before the tree is touched, so a broken pattern
         never interrupts what the tree is showing."""
         _, maps = await self.maps_for(hosts)
         binds = Bindings(self.hass, bindings)
+        binds.overrides = dict(fakes or {})
         try:
             ctl = await self.engine.load(source, maps)
             for c in ctl:
