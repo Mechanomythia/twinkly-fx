@@ -19,9 +19,19 @@ target:
   entity_id: [light.gen1, light.gen2]
 data:
   effect: sparkle_wave
-  duration: 8
   only_if_on: true   # skip strings that are off
+  linger: 300        # seconds the tree stays live after the last input
 ```
+
+## Live tree
+
+`sparkle_wave` and `dial` are inputs to one live scene, not canned animations. Every
+`sparkle_wave` call launches one more wave that rolls up the tree on its own; click twice and
+two waves travel up together, overlapping where they meet. Turning the dial meanwhile moves
+the comet through the same scene. The tree stays live (streaming the base twinkle) for
+`linger` seconds after the last input, default 5 minutes, then crossfades back to the movie.
+If all strings are switched off meanwhile, the session ends at once. (`duration` only
+applies to `warm_twinkle`.)
 
 ## Dial swoosh
 
@@ -31,7 +41,8 @@ target:
   entity_id: [light.gen1, light.gen2]
 data:
   position: 0.25   # turns: 1.0 = one lap around the tree, keeps counting past 1
-  hold: 4          # seconds after the last call before it fades out
+  hold: 4          # seconds after the last call before the comet fades out
+  linger: 300      # seconds the tree stays live after that
 ```
 
 A comet of light that swooshes around the tree to the given position and stays there.

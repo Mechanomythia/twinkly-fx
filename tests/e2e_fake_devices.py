@@ -87,28 +87,28 @@ async def main():
     fx = FxRunner(hass)
 
     # 1. normal run
-    await fx.play([f.ip for f in fakes], "sparkle_wave", 2.0, True)
+    await fx.play([f.ip for f in fakes], "sparkle_wave", 2.0, True, linger=0.5)
     await fx.task
     for f in fakes: print(f"run1 {f.ip}: frames={f.frames} bad={f.bad} modes={f.modes}")
 
     # 2. supersede mid-run, then stop
     for f in fakes: f.modes.clear(); f.frames = 0
-    await fx.play([f.ip for f in fakes], "sparkle_wave", 5.0, True)
+    await fx.play([f.ip for f in fakes], "sparkle_wave", 5.0, True, linger=0.5)
     await asyncio.sleep(1)
-    await fx.play([f.ip for f in fakes], "sparkle_wave", 5.0, True)
+    await fx.play([f.ip for f in fakes], "sparkle_wave", 5.0, True, linger=0.5)
     await asyncio.sleep(1)
     await fx.stop()
     for f in fakes: print(f"run2 {f.ip}: frames={f.frames} modes={f.modes} final={f.mode}")
 
     # 3. only_if_on skips an off string
     fakes[0].mode = "off"; [f.modes.clear() for f in fakes]
-    await fx.play([f.ip for f in fakes], "sparkle_wave", 1.0, True); await fx.task
+    await fx.play([f.ip for f in fakes], "sparkle_wave", 1.0, True, linger=0.5); await fx.task
     for f in fakes: print(f"run3 {f.ip}: modes={f.modes} final={f.mode}")
 
     # 4. token invalidated (core integration re-logged in) -> re-login
     fakes[1].token = base64.b64encode(b"NEWTOKEN").decode(); fakes[0].mode = "movie"
     [f.modes.clear() for f in fakes]
-    await fx.play([f.ip for f in fakes], "sparkle_wave", 1.0, True); await fx.task
+    await fx.play([f.ip for f in fakes], "sparkle_wave", 1.0, True, linger=0.5); await fx.task
     for f in fakes: print(f"run4 {f.ip}: modes={f.modes} final={f.mode}")
     # 5. upload the warm twinkle movie
     [f.modes.clear() for f in fakes]
@@ -118,11 +118,11 @@ async def main():
     [f.modes.clear() for f in fakes]
     for f in fakes: f.frames = 0
     hosts = [f.ip for f in fakes]
-    await fx.dial(hosts, 0.0, 0.8, True)
+    await fx.dial(hosts, 0.0, 0.8, True, linger=0.0)
     task = fx.task
     for i in range(1, 11):
         await asyncio.sleep(0.05)
-        await fx.dial(hosts, i * 0.1, 0.8, True)
+        await fx.dial(hosts, i * 0.1, 0.8, True, linger=0.0)
     same = fx.task is task
     await fx.task
     print(f"run6 dial: same_session={same} head={fx.fx.head:.2f} target={fx.fx.state.target:.2f}")
@@ -130,11 +130,11 @@ async def main():
 
     # 7. NFC sparkle takes over a dial session, then dialing again starts a new one
     [f.modes.clear() for f in fakes]
-    await fx.dial(hosts, 0.0, 5, True, [(255,0,0),(0,180,0),(255,215,0)])
+    await fx.dial(hosts, 0.0, 5, True, [(255,0,0),(0,180,0),(255,215,0)], linger=0.0)
     await asyncio.sleep(0.3)
-    await fx.play(hosts, "sparkle_wave", 1.0, True)
+    await fx.play(hosts, "sparkle_wave", 1.0, True, linger=0.5)
     await asyncio.sleep(0.2)
-    await fx.dial(hosts, 0.5, 0.5, True)
+    await fx.dial(hosts, 0.5, 0.5, True, linger=0.0)
     await fx.task
     for f in fakes: print(f"run7 {f.ip}: modes={f.modes} final={f.mode}")
 
@@ -145,7 +145,7 @@ async def main():
     fakes[0].mode = "color"; fakes[1].mode = "movie"
     for f in fakes: f.modes.clear(); f.brights.clear()
     pal = [(122,108,255),(255,110,186)]
-    await fx.play(hosts, "sparkle_wave", 1.0, True, pal); await fx.task
+    await fx.play(hosts, "sparkle_wave", 1.0, True, pal, linger=0.5); await fx.task
     devs = [fx.devices[h] for h in hosts]
     movie0 = WarmTwinkle(_heights(devs), 0.0, pal).render(0.0)[fakes[1].ip]
     want = b"".join(bytes(p) for p in movie0)
@@ -154,13 +154,13 @@ async def main():
     print(f"run8 gen1: modes={fakes[0].modes} last-frame max={max(fakes[0].last)} brights={fakes[0].brights}")
     # 9. other movie on Gen2 (Merle's) -> black + fade-in there too
     fakes[1].movie_name = "Merle"; fakes[1].modes.clear(); fakes[1].brights.clear()
-    await fx.play([fakes[1].ip], "sparkle_wave", 0.5, True); await fx.task
+    await fx.play([fakes[1].ip], "sparkle_wave", 0.5, True, linger=0.5); await fx.task
     print(f"run9 gen2 merle: modes={fakes[1].modes} max={max(fakes[1].last)} brights={fakes[1].brights}")
 
     # 10. token killed mid-stream (another client logged in): watchdog re-logs in, frames recover
     fakes[1].movie_name = "Warm twinkle"
     for f in fakes: f.frames = 0; f.bad = 0
-    await fx.play(hosts, "sparkle_wave", 5.0, True)
+    await fx.play(hosts, "sparkle_wave", 5.0, True, linger=0.5)
     await asyncio.sleep(1.0)
     fakes[1].token = base64.b64encode(b"OTHERAPP").decode()
     await asyncio.sleep(1.0); bad_mid = fakes[1].bad
@@ -175,8 +175,24 @@ async def main():
     core = Core(fakes[1]); fx._core_client = lambda h: core if h == fakes[1].ip else None
     fakes[1].token = base64.b64encode(b"COREAPP1").decode(); core._token = fakes[1].token
     fakes[1].frames = fakes[1].bad = 0
-    await fx.play(hosts, "sparkle_wave", 1.0, True); await fx.task
+    await fx.play(hosts, "sparkle_wave", 1.0, True, linger=0.5); await fx.task
     print(f"run11 shared: frames={fakes[1].frames} bad={fakes[1].bad} core logins={core.logins} our token==core={fx.devices[fakes[1].ip]._token == core._token}")
+
+    # 12. waves are a simulation: each click its own wave, running at the same time
+    fx._core_client = lambda h: None
+    await fx.play(hosts, "sparkle_wave", 1.0, True, linger=0.3)
+    await asyncio.sleep(0.5)
+    await fx.play(hosts, "sparkle_wave", 1.0, True, linger=0.3)
+    st = fx.live; n_mid = len(st.waves); same = fx.fx.state is st
+    await asyncio.sleep(0.4)
+    await fx.play(hosts, "sparkle_wave", 1.0, True, linger=0.3)
+    n3 = len(st.waves)
+    t0 = asyncio.get_running_loop().time(); await fx.task
+    print(f"run12 waves: after 2 clicks={n_mid} after 3={n3} one session={same} lasted {asyncio.get_running_loop().time()-t0:.1f}s more")
+    # 13. linger: stays live after the last wave, then hands over
+    t0 = asyncio.get_running_loop().time()
+    await fx.play(hosts, "sparkle_wave", 1.0, True, linger=4.0); await fx.task
+    print(f"run13 linger=4: session {asyncio.get_running_loop().time()-t0:.1f}s, modes={fakes[1].modes[-2:]}")
     await sess.close(); await hass.async_stop()
 
 asyncio.run(main())

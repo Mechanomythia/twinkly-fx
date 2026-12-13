@@ -28,12 +28,14 @@ from .const import (
     ATTR_DURATION,
     ATTR_EFFECT,
     ATTR_HOLD,
+    ATTR_LINGER,
     ATTR_ONLY_IF_ON,
     ATTR_PALETTE,
     ATTR_POSITION,
     BLACK_FADE,
     DEFAULT_DURATION,
     DEFAULT_HOLD,
+    DEFAULT_LINGER,
     DOMAIN,
     FADE_IN,
     FADE_IN_STEPS,
@@ -47,7 +49,7 @@ from .const import (
     WATCH_INTERVAL,
 )
 from .device import TwinklyDevice, TwinklyFxError
-from .effects import EFFECTS, MOVIES, DialState, DialSwoosh, WarmTwinkle
+from .effects import EFFECTS, MOVIES, LiveState, LiveTree, WarmTwinkle
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -59,6 +61,9 @@ PLAY_SCHEMA = cv.make_entity_service_schema(
         ),
         vol.Optional(ATTR_ONLY_IF_ON, default=True): cv.boolean,
         vol.Optional(ATTR_PALETTE): vol.Any(None, cv.string, list),
+        vol.Optional(ATTR_LINGER, default=DEFAULT_LINGER): vol.All(
+            vol.Coerce(float), vol.Range(min=0, max=3600)
+        ),
     }
 )
 
@@ -71,6 +76,9 @@ DIAL_SCHEMA = cv.make_entity_service_schema(
         ),
         vol.Optional(ATTR_ONLY_IF_ON, default=True): cv.boolean,
         vol.Optional(ATTR_PALETTE): vol.Any(None, cv.string, list),
+        vol.Optional(ATTR_LINGER, default=DEFAULT_LINGER): vol.All(
+            vol.Coerce(float), vol.Range(min=0, max=3600)
+        ),
     }
 )
 
@@ -185,7 +193,7 @@ class FxRunner:
         self.handover: dict[str, str] = {}
         self.task: asyncio.Task | None = None
         self.fx = None
-        self.dial_state: DialState | None = None
+        self.live: LiveState | None = None
         self._lock = asyncio.Lock()
         self._superseded = False
 
@@ -203,52 +211,72 @@ class FxRunner:
                 return getattr(getattr(entry, "runtime_data", None), "client", None)
         return None
 
-    async def _watch(self, devs: list[TwinklyDevice]) -> None:
+    async def _watch(self, devs: list[TwinklyDevice], fx=None) -> None:
         """While an effect streams: keep the tokens valid (a 401 re-logs in, and the
         UDP frames pick up the new token) and put a string that dropped out of
         realtime (rt timeout, group sync) back in. A string switched off stays off."""
         while True:
             await asyncio.sleep(WATCH_INTERVAL)
+            off = 0
             for d in devs:
                 try:
                     mode = await d.get_mode()
                     if mode == "off":
+                        off += 1
                         self.saved_modes[d.host] = "off"
                     elif mode != "rt":
                         _LOGGER.debug("%s left realtime (%s), back in", d.name, mode)
                         await d.set_mode("rt")
                 except TwinklyFxError as err:
                     _LOGGER.debug("watch %s: %s", d.host, err)
+            state = getattr(fx, "state", None)
+            if off == len(devs) and state is not None:
+                _LOGGER.debug("all strings switched off, ending the live tree")
+                state.stop_now = True
+                return
 
     async def play(
-        self, hosts: list[str], effect: str, duration: float, only_if_on: bool, palette=None
+        self, hosts: list[str], effect: str, duration: float, only_if_on: bool, palette=None,
+        linger: float = DEFAULT_LINGER,
     ) -> None:
+        if effect == "sparkle_wave":
+            # a wave is an input to the live tree: every call adds one more
+            await self._live(hosts, only_if_on, palette, linger, lambda st, now: st.add_wave(now, linger))
+            return
         await self._start(
             hosts, only_if_on, lambda devs: EFFECTS[effect](_heights(devs), duration, palette), effect
         )
 
     async def dial(
-        self, hosts: list[str], position: float, hold: float, only_if_on: bool, palette=None
+        self, hosts: list[str], position: float, hold: float, only_if_on: bool, palette=None,
+        linger: float = DEFAULT_LINGER,
     ) -> None:
-        """Point the swoosh at `position` (turns). While a dial session runs this
-        only updates the shared state: no HTTP, so it can be called many times a
-        second. Starts a session (realtime mode) when none is running."""
+        """Point the swoosh at `position` (turns)."""
+        await self._live(
+            hosts, only_if_on, palette, linger, lambda st, now: st.update(position, hold, now, linger)
+        )
+
+    async def _live(self, hosts, only_if_on: bool, palette, linger: float, apply) -> None:
+        """Feed an input to the live tree. While a session runs this only updates
+        the shared state: no HTTP, so it can be called many times a second. Starts
+        a session (realtime mode) when none is running."""
         loop = asyncio.get_running_loop()
         now = loop.time()
-        st = self.dial_state
+        st = self.live
         if st and st.hosts == tuple(hosts):
             if not st.ended:
-                st.update(position, hold, now)
+                apply(st, now)
                 return
             if now < st.dormant_until:   # strings were off a moment ago
                 return
-        st = DialState(hosts, position, hold, now)
-        self.dial_state = st
+        st = LiveState(hosts, now, linger)
+        apply(st, now)
+        self.live = st
         await self._start(
             hosts,
             only_if_on,
-            lambda devs: DialSwoosh(_heights(devs), _angles(devs), st, loop.time, palette),
-            "dial",
+            lambda devs: LiveTree(_heights(devs), _angles(devs), st, loop.time, palette),
+            "live",
         )
         if self.task is None or self.task.done() or self.fx is None or getattr(self.fx, "state", None) is not st:
             st.ended = True                 # nothing to stream to (all off)
@@ -336,7 +364,7 @@ class FxRunner:
         watch = None
         try:
             await asyncio.gather(*(d.set_mode("rt") for d in devs))
-            watch = self.hass.async_create_background_task(self._watch(devs), f"{DOMAIN}_watch")
+            watch = self.hass.async_create_background_task(self._watch(devs, fx), f"{DOMAIN}_watch")
 
             fps = getattr(fx, "fps", FPS)
             loop = asyncio.get_running_loop()
@@ -347,7 +375,8 @@ class FxRunner:
                     d.send(sock, frames[d.host])
                 frame += 1
                 await asyncio.sleep(max(0.0, start + frame / fps - loop.time()))
-            await self._handover(devs, fx, sock, t, fps)
+            if not getattr(getattr(fx, "state", None), "stop_now", False):
+                await self._handover(devs, fx, sock, t, fps)
         except TwinklyFxError as err:
             _LOGGER.warning("Effect %s failed: %s", name, err)
         finally:
@@ -446,7 +475,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise ServiceValidationError("No Twinkly lights in the target")
         await runner.play(
             hosts, call.data[ATTR_EFFECT], call.data[ATTR_DURATION], call.data[ATTR_ONLY_IF_ON],
-            _palette(call.data.get(ATTR_PALETTE)),
+            _palette(call.data.get(ATTR_PALETTE)), call.data[ATTR_LINGER],
         )
 
     async def handle_dial(call: ServiceCall) -> None:
@@ -455,7 +484,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise ServiceValidationError("No Twinkly lights in the target")
         await runner.dial(
             hosts, call.data[ATTR_POSITION], call.data[ATTR_HOLD], call.data[ATTR_ONLY_IF_ON],
-            _palette(call.data.get(ATTR_PALETTE)),
+            _palette(call.data.get(ATTR_PALETTE)), call.data[ATTR_LINGER],
         )
 
     async def handle_stop(call: ServiceCall) -> None:

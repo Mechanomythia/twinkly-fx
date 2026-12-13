@@ -106,26 +106,48 @@ class SparkleWave(WarmTwinkle):
         return out
 
 
-class DialState:
-    """Shared between the twinkly_fx.dial service and the running DialSwoosh.
+WAVE_TRAVEL = 2.5   # s for a wave to roll from the bottom to the top of the tree
+WAVE_WIDTH = 0.07   # band half-width, in tree heights
 
-    `target` is the dial position in turns (unbounded: 1.0 = one full lap around
-    the tree, 2.0 = two laps). Updating it is all a dial call does while the
-    effect runs, so updates cost no HTTP at all.
+
+class LiveState:
+    """Shared between the services and the running LiveTree.
+
+    Inputs only change this object (no HTTP), so services can fire many times a
+    second. `target` is the dial position in turns (unbounded: 1.0 = one lap
+    around the tree); None until the dial is first turned. `waves` holds the
+    clock time each wave was launched: every click adds one, and each rolls up
+    the tree on its own. The session stays live for `linger` seconds after the
+    last input, then hands back to the movie.
     """
 
-    def __init__(self, hosts: list[str], position: float, hold: float, now: float) -> None:
+    def __init__(self, hosts: list[str], now: float, linger: float) -> None:
         self.hosts = tuple(hosts)
-        self.target = position
-        self.hold = hold
+        self.target: float | None = None
+        self.hold = 4.0
+        self.dial_touched = -1e9
         self.touched = now
+        self.linger = linger
+        self.waves: list[float] = []
         self.ended = False
-        self.dormant_until = 0.0   # strings were off: ignore calls until then
+        self.stop_now = False       # all strings were switched off: end at once
+        self.dormant_until = 0.0    # strings were off: ignore calls until then
 
-    def update(self, position: float, hold: float, now: float) -> None:
+    def update(self, position: float, hold: float, now: float, linger: float | None = None) -> None:
         self.target = position
         self.hold = hold
+        self.dial_touched = self.touched = now
+        if linger is not None:
+            self.linger = linger
+
+    def add_wave(self, now: float, linger: float | None = None) -> None:
+        self.waves.append(now)
         self.touched = now
+        if linger is not None:
+            self.linger = linger
+
+
+DialState = LiveState  # old name
 
 
 SWOOSH_HEAD = (255, 236, 190)  # white-gold head
@@ -133,14 +155,16 @@ SWOOSH_TAIL = (255, 120, 20)   # amber tail
 TWIST = 0.12                   # turns of twist bottom→top, makes the ribbon a swirl
 
 
-class DialSwoosh(WarmTwinkle):
-    """A comet that follows a dial around the tree.
+class LiveTree(WarmTwinkle):
+    """The tree as a live scene: the warm twinkle base, a comet that follows the
+    dial, and any number of independent sparkle waves.
 
-    The head chases DialState.target on a critically damped spring, so sparse
-    updates still give a smooth swoosh that lands exactly on the dial position.
-    Its tail grows with speed. Strings with a 3D layout use the angle around the
-    trunk; strings without one fall back to height (the swoosh climbs and wraps).
-    Fades out `hold` seconds after the last update, then ends.
+    The comet chases LiveState.target on a critically damped spring, so sparse
+    updates still give a smooth swoosh that lands exactly on the dial position;
+    its tail grows with speed and it fades `hold` s after the last turn. Strings
+    with a 3D layout use the angle around the trunk; strings without one fall back
+    to height. Each wave is its own front rolling up the tree; overlapping waves
+    add up. Ends `linger` s after the last input, once everything has faded.
     """
 
     fps = 30
@@ -150,7 +174,7 @@ class DialSwoosh(WarmTwinkle):
         self,
         heights: dict[str, list[float]],
         angles: dict[str, list[float] | None],
-        state: DialState,
+        state: LiveState,
         clock,
         palette=None,
     ) -> None:
@@ -164,38 +188,61 @@ class DialSwoosh(WarmTwinkle):
             ]
             for k, hs in heights.items()
         }
-        self.head = state.target
+        self.head = state.target if state.target is not None else 0.0
+        self.has_head = state.target is not None
         self.vel = 0.0
         self.dir = 1.0
         self.env = 0.0
         self.last_t = 0.0
         self.spark = {k: [0.0] * len(hs) for k, hs in heights.items()}
 
-    def _idle(self) -> float:
-        return self.clock() - self.state.touched
-
     def done(self, t: float) -> bool:
-        return self._idle() > self.state.hold and self.env < 0.01
+        st = self.state
+        if st.stop_now:
+            return True
+        return (
+            self.clock() - st.touched > st.linger
+            and self.env < 0.01
+            and not st.waves
+            and not any(v > 0.02 for sp in self.spark.values() for v in sp)
+        )
 
     def _step(self, t: float) -> None:
         dt = min(0.1, max(0.0, t - self.last_t))
         self.last_t = t
-        # critically damped spring, sub-stepped for stability
-        n = max(1, int(dt / 0.005))
-        h = dt / n
-        w = self.OMEGA
-        for _ in range(n):
-            acc = w * w * (self.state.target - self.head) - 2 * w * self.vel
-            self.vel += acc * h
-            self.head += self.vel * h
-        if abs(self.vel) > 0.02:
-            self.dir = 1.0 if self.vel > 0 else -1.0
-        want = 1.0 if self._idle() < self.state.hold else 0.0
+        st = self.state
+        if st.target is not None and not self.has_head:
+            self.head, self.vel, self.has_head = st.target, 0.0, True   # first turn: start there
+        if self.has_head:
+            # critically damped spring, sub-stepped for stability
+            n = max(1, int(dt / 0.005))
+            h = dt / n
+            w = self.OMEGA
+            for _ in range(n):
+                acc = w * w * (st.target - self.head) - 2 * w * self.vel
+                self.vel += acc * h
+                self.head += self.vel * h
+            if abs(self.vel) > 0.02:
+                self.dir = 1.0 if self.vel > 0 else -1.0
+        want = 1.0 if self.has_head and self.clock() - st.dial_touched < st.hold else 0.0
         rate = 8.0 if want > self.env else 2.0   # quick in, softer fade out
         self.env += (want - self.env) * min(1.0, rate * dt)
 
+    def _fronts(self) -> list[float]:
+        """Height of each live wave front; drops waves that left the top."""
+        now = self.clock()
+        fronts, keep = [], []
+        for w0 in self.state.waves:
+            f = (now - w0) / WAVE_TRAVEL * 1.3 - 0.15   # -0.15 .. 1.15
+            if f < 1.15 + 3 * WAVE_WIDTH:
+                keep.append(w0)
+                fronts.append(f)
+        self.state.waves[:] = keep
+        return fronts
+
     def render(self, t: float) -> dict[str, list[tuple[int, int, int]]]:
         self._step(t)
+        fronts = self._fronts()
         env, head, d = self.env, self.head, self.dir
         speed = abs(self.vel)
         tail_len = 0.035 + min(0.45, speed * 0.2)
@@ -204,10 +251,21 @@ class DialSwoosh(WarmTwinkle):
         dim = 1.0 - 0.45 * env                       # let the swoosh pop
         out = {}
         for key, phases in self.phases.items():
-            sp, px = self.spark[key], []
+            sp, px, hs = self.spark[key], [], self.heights[key]
             for i, ph in enumerate(phases):
                 r, g, b = self.base(key, i, t)
                 r, g, b = r * dim, g * dim, b * dim
+                if fronts:
+                    h = hs[i]
+                    band = 0.0
+                    for f in fronts:
+                        x = (h - f) / WAVE_WIDTH
+                        if -3.0 < x < 3.0:
+                            band += math.exp(-x * x)
+                    if band > 0.003:
+                        r, g, b = r + 120 * band, g + 90 * band, b + 40 * band
+                        if random.random() < min(1.0, band) * 0.35:
+                            sp[i] = 1.0
                 if env > 0.005:
                     delta = (ph - head + 0.5) % 1.0 - 0.5   # signed, in turns
                     glow = math.exp(-((delta / 0.045) ** 2))
@@ -231,6 +289,9 @@ class DialSwoosh(WarmTwinkle):
                 px.append((_clamp(r), _clamp(g), _clamp(b)))
             out[key] = px
         return out
+
+
+DialSwoosh = LiveTree  # old name
 
 
 # effects for twinkly_fx.play

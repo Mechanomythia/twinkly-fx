@@ -28,6 +28,14 @@ play:
       example: "red, green, gold"
       selector:
         text:
+    linger:
+      default: 300
+      selector:
+        number:
+          min: 0
+          max: 3600
+          step: 5
+          unit_of_measurement: s
 
 dial:
   target:
@@ -60,6 +68,14 @@ dial:
       example: "red, green, gold"
       selector:
         text:
+    linger:
+      default: 300
+      selector:
+        number:
+          min: 0
+          max: 3600
+          step: 5
+          unit_of_measurement: s
 
 stop:
 
