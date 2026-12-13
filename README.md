@@ -64,8 +64,18 @@ data:
 Renders a seamless 20 s loop and stores it on the strings, so the base look runs on the
 devices themselves (no streaming, works without HA). Gen1 strings have a single movie slot,
 which gets overwritten; Gen2+ add it to their movie list (re-uploading adds another copy).
-After an effect, strings return to movie mode, i.e. this loop. `sparkle_wave` draws the same
-base with the same per-LED parameters, so the handover is barely visible.
+After an effect, strings return to movie mode, i.e. this loop.
+
+### Handover
+
+Every effect ends with a fade instead of a snap:
+
+- **Back to this movie** (Gen1, or Gen2 whose current movie is "Warm twinkle"): the last 1.2 s
+  crossfade into the movie's final second, so the last streamed frame *is* movie frame 0.
+  Switching to movie mode, which starts the movie at frame 0, is then invisible. Upload the
+  movie with the same `palette` you play effects with, or the colours will not line up.
+- **Anything else** (another movie, a colour, an effect): fade to black in 0.6 s, switch mode
+  at brightness 0, then fade the brightness back up in 1 s.
 
 ## Effects
 

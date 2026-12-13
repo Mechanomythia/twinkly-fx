@@ -182,6 +182,24 @@ class TwinklyDevice:
             await self.set_mode("movie")
         _LOGGER.info("%s: uploaded movie '%s' (%s frames)", self.name, name, len(frames))
 
+    async def current_movie_name(self) -> str | None:
+        """Name of the movie that plays in movie mode. Gen1 has one unnamed slot: None."""
+        if self.proto == 1:
+            return None
+        try:
+            return (await self._req("GET", "movies/current")).get("name")
+        except TwinklyFxError:
+            return None
+
+    async def get_brightness(self) -> int:
+        data = await self._req("GET", "led/out/brightness")
+        return int(data.get("value", 100)) if data.get("mode", "enabled") == "enabled" else 100
+
+    async def set_brightness(self, value: int) -> None:
+        await self._req(
+            "POST", "led/out/brightness", {"mode": "enabled", "type": "A", "value": max(0, min(100, int(value)))}
+        )
+
     async def get_mode(self) -> str:
         return (await self._req("GET", "led/mode")).get("mode", "movie")
 

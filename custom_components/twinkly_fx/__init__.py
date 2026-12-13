@@ -31,17 +31,22 @@ from .const import (
     ATTR_ONLY_IF_ON,
     ATTR_PALETTE,
     ATTR_POSITION,
+    BLACK_FADE,
     DEFAULT_DURATION,
     DEFAULT_HOLD,
     DOMAIN,
+    FADE_IN,
+    FADE_IN_STEPS,
     FPS,
+    MOVIE_FADE,
+    MOVIE_NAME,
     SERVICE_DIAL,
     SERVICE_PLAY,
     SERVICE_STOP,
     SERVICE_UPLOAD_MOVIE,
 )
 from .device import TwinklyDevice, TwinklyFxError
-from .effects import EFFECTS, MOVIES, DialState, DialSwoosh
+from .effects import EFFECTS, MOVIES, DialState, DialSwoosh, WarmTwinkle
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -174,6 +179,9 @@ class FxRunner:
         self.hass = hass
         self.devices: dict[str, TwinklyDevice] = {}
         self.saved_modes: dict[str, str] = {}
+        # how each string goes back when an effect ends: "movie" = crossfade into our
+        # own movie (seamless), "black" = fade to black, then fade the old mode in
+        self.handover: dict[str, str] = {}
         self.task: asyncio.Task | None = None
         self.fx = None
         self.dial_state: DialState | None = None
@@ -248,6 +256,12 @@ class FxRunner:
                         _LOGGER.debug("%s is off, skipping", d.name)
                         continue
                     self.saved_modes[d.host] = mode
+                    self.handover[d.host] = "black"
+                    if mode == "movie":
+                        name = await d.current_movie_name()
+                        # Gen1 has a single slot, assumed to hold our uploaded movie
+                        if name is None or MOVIE_NAME.lower() in name.lower():
+                            self.handover[d.host] = "movie"
                 active.append(d)
             if not active:
                 self.fx = None
@@ -305,6 +319,7 @@ class FxRunner:
                     d.send(sock, frames[d.host])
                 frame += 1
                 await asyncio.sleep(max(0.0, start + frame / fps - loop.time()))
+            await self._handover(devs, fx, sock, t, fps)
         except TwinklyFxError as err:
             _LOGGER.warning("Effect %s failed: %s", name, err)
         finally:
@@ -316,12 +331,79 @@ class FxRunner:
                 for host in list(self.saved_modes):
                     await self._restore_one(host)
 
+    async def _handover(self, devs: list[TwinklyDevice], fx, sock, t_end: float, fps: int) -> None:
+        """Fade the end of an effect into what the strings show next.
+
+        Strings going back to our own movie get a crossfade into the movie's last
+        second, so the final realtime frame is the movie's first frame: switching to
+        movie mode (which starts the movie at frame 0) is then invisible. Other
+        strings fade to black; _restore_one fades their mode in with brightness."""
+        kinds = {d.host: self.handover.get(d.host, "black") for d in devs}
+        to_movie = "movie" in kinds.values()
+        length = MOVIE_FADE if to_movie else BLACK_FADE
+        loop = asyncio.get_running_loop()
+        start, frame = loop.time(), 0
+        while True:
+            s = min(length, loop.time() - start)
+            a = s / length
+            a = a * a * (3 - 2 * a)  # smoothstep
+            cur = fx.render(t_end + s)
+            # movie time runs up to the loop end, which equals movie frame 0
+            tgt = WarmTwinkle.render(fx, (fx.loop - length + s) % fx.loop) if to_movie else None
+            for d in devs:
+                c = cur[d.host]
+                if kinds[d.host] == "movie":
+                    g = tgt[d.host]
+                    px = [
+                        (
+                            round(p[0] + (q[0] - p[0]) * a),
+                            round(p[1] + (q[1] - p[1]) * a),
+                            round(p[2] + (q[2] - p[2]) * a),
+                        )
+                        for p, q in zip(c, g)
+                    ]
+                else:
+                    k = 1.0 - a
+                    px = [(round(p[0] * k), round(p[1] * k), round(p[2] * k)) for p in c]
+                d.send(sock, px)
+            if s >= length:
+                return
+            frame += 1
+            await asyncio.sleep(max(0.0, start + frame / fps - loop.time()))
+
     async def _restore_one(self, host: str) -> None:
         mode = self.saved_modes.pop(host, "movie")
+        kind = self.handover.pop(host, "black")
+        dev = self.devices[host]
+        if kind == "movie" or mode == "off":
+            try:
+                await dev.set_mode(mode)
+            except TwinklyFxError as err:
+                _LOGGER.warning("Could not restore %s to %s: %s", host, mode, err)
+            return
+        # came from black: switch at brightness 0, then fade the old mode in
         try:
-            await self.devices[host].set_mode(mode)
+            level = await dev.get_brightness()
+        except TwinklyFxError:
+            level = None
+        try:
+            if level is not None:
+                await dev.set_brightness(0)
+            await dev.set_mode(mode)
+            if level is not None:
+                for i in range(1, FADE_IN_STEPS + 1):
+                    await asyncio.sleep(FADE_IN / FADE_IN_STEPS)
+                    await dev.set_brightness(round(level * (i / FADE_IN_STEPS) ** 2))
+        except asyncio.CancelledError:
+            if level is not None:
+                with suppress(TwinklyFxError):
+                    await dev.set_brightness(level)
+            raise
         except TwinklyFxError as err:
             _LOGGER.warning("Could not restore %s to %s: %s", host, mode, err)
+            if level is not None:
+                with suppress(TwinklyFxError):
+                    await dev.set_brightness(level)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

@@ -10,6 +10,7 @@ class Fake:
     def __init__(self, ip, gen1, n):
         self.ip, self.gen1, self.n = ip, gen1, n
         self.mode, self.modes, self.frames, self.bad = "movie", [], 0, 0
+        self.movie_name, self.bright, self.brights, self.last = "2 Warm twinkle", 100, [], b""
         self.token = base64.b64encode(b"T" + ip.encode()[-7:].rjust(7, b"0")).decode()
     def app(self):
         a = web.Application()
@@ -31,6 +32,17 @@ class Fake:
         a.router.add_get("/xled/v1/gestalt", gestalt); a.router.add_post("/xled/v1/login", login)
         a.router.add_post("/xled/v1/verify", verify); a.router.add_route("*", "/xled/v1/led/mode", mode)
         a.router.add_get("/xled/v1/led/layout/full", layout)
+        async def bright(r):
+            if not auth(r): return web.Response(status=401)
+            if r.method == "POST":
+                self.bright = (await r.json())["value"]; self.brights.append(self.bright)
+            return web.json_response({"mode": "enabled", "value": self.bright, "code": 1000})
+        a.router.add_route("*", "/xled/v1/led/out/brightness", bright)
+        async def current(r):
+            if not auth(r): return web.Response(status=401)
+            if r.method == "GET": return web.json_response({"id": 1, "name": self.movie_name, "code": 1000})
+            body = await r.json(); self.uploads.append(("json", r.path, body))
+            return web.json_response({"code": 1000})
         self.uploads = []
         async def movie_full(r):
             if not auth(r): return web.Response(status=401)
@@ -48,7 +60,7 @@ class Fake:
             a.router.add_post("/xled/v1/movies/full", movie_full)
             a.router.add_route("*", "/xled/v1/movies", movie_json)
             a.router.add_post("/xled/v1/movies/new", movie_json)
-            a.router.add_post("/xled/v1/movies/current", movie_json)
+            a.router.add_route("*", "/xled/v1/movies/current", current)
         return a
     def datagram_received(self, data, addr):
         raw = base64.b64decode(self.token)
@@ -57,6 +69,7 @@ class Fake:
         else:
             ok = data[0] == 3 and data[1:9] == raw and data[9:11] == b"\0\0" and len(data) == 12 + self.n * 3
         self.frames += ok; self.bad += not ok
+        if ok: self.last = data[10:] if self.gen1 else data[12:]
     def connection_made(self, t): pass
     def error_received(self, e): pass
     def connection_lost(self, e): pass
@@ -124,6 +137,25 @@ async def main():
     await fx.dial(hosts, 0.5, 0.5, True)
     await fx.task
     for f in fakes: print(f"run7 {f.ip}: modes={f.modes} final={f.mode}")
+
+    # 8. handover: Gen2 shows our movie -> last RT frame must equal movie frame 0;
+    #    Gen1 in "color" mode -> fade to black, then brightness fade-in
+    from twinkly_fx.effects import WarmTwinkle
+    from twinkly_fx import _heights
+    fakes[0].mode = "color"; fakes[1].mode = "movie"
+    for f in fakes: f.modes.clear(); f.brights.clear()
+    pal = [(122,108,255),(255,110,186)]
+    await fx.play(hosts, "sparkle_wave", 1.0, True, pal); await fx.task
+    devs = [fx.devices[h] for h in hosts]
+    movie0 = WarmTwinkle(_heights(devs), 0.0, pal).render(0.0)[fakes[1].ip]
+    want = b"".join(bytes(p) for p in movie0)
+    diff = max(abs(a - b) for a, b in zip(fakes[1].last, want))
+    print(f"run8 gen2: modes={fakes[1].modes} last-frame vs movie frame0 max diff={diff} brights={fakes[1].brights}")
+    print(f"run8 gen1: modes={fakes[0].modes} last-frame max={max(fakes[0].last)} brights={fakes[0].brights}")
+    # 9. other movie on Gen2 (Merle's) -> black + fade-in there too
+    fakes[1].movie_name = "Merle"; fakes[1].modes.clear(); fakes[1].brights.clear()
+    await fx.play([fakes[1].ip], "sparkle_wave", 0.5, True); await fx.task
+    print(f"run9 gen2 merle: modes={fakes[1].modes} max={max(fakes[1].last)} brights={fakes[1].brights}")
     await sess.close(); await hass.async_stop()
 
 asyncio.run(main())
