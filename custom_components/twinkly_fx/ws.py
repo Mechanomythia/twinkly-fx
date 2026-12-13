@@ -71,7 +71,7 @@ def _preview(hass: HomeAssistant) -> Preview:
 
 @callback
 def async_register(hass: HomeAssistant) -> None:
-    for cmd in (ws_info, ws_save, ws_delete, ws_preview, ws_control, ws_pulse, ws_broadcast):
+    for cmd in (ws_info, ws_save, ws_delete, ws_preview, ws_control, ws_pulse, ws_broadcast, ws_bench):
         websocket_api.async_register_command(hass, cmd)
 
 
@@ -247,3 +247,47 @@ async def ws_broadcast(hass, connection, msg) -> None:
         connection.send_error(msg["id"], "pattern_failed", str(err))
         return
     connection.send_result(msg["id"], _status(runner))
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "twinkly_fx/bench",
+    vol.Required("pattern"): str,
+    vol.Optional("frames", default=60): vol.All(int, vol.Range(min=1, max=600)),
+    vol.Optional("entity_id"): [str],
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_bench(hass, connection, msg) -> None:
+    """Time a pattern on this machine with the real pixel map (no lights touched)."""
+    import time
+
+    from . import _hosts_for  # noqa: PLC0415
+
+    runner = _runner(hass)
+    saved = runner.store.find(msg["pattern"])
+    source = saved["source"] if saved else msg["pattern"]
+    values = {k: 0.0 for k in (saved or {}).get("bindings", {})}
+    hosts = _hosts_for(hass, set(msg.get("entity_id") or twinkly_lights(hass)))
+    devs, maps = await runner.maps_for(hosts)
+    eng = PixelblazeEngine()
+    try:
+        t0 = time.perf_counter()
+        await eng.load(source, maps)
+        load_ms = (time.perf_counter() - t0) * 1000
+        times = []
+        for k in range(msg["frames"]):
+            t0 = time.perf_counter()
+            await eng.frame(k / 30, 33.3, values)
+            times.append((time.perf_counter() - t0) * 1000)
+    except PatternError as err:
+        connection.send_error(msg["id"], "pattern_failed", str(err))
+        return
+    finally:
+        await eng.kill()
+    times.sort()
+    connection.send_result(msg["id"], {
+        "leds": sum(len(v) for v in maps.values()),
+        "load_ms": round(load_ms), "avg_ms": round(sum(times) / len(times), 2),
+        "p50_ms": round(times[len(times) // 2], 2), "max_ms": round(times[-1], 2),
+        "strings": [{"name": d.name, "leds": d.n, "layout": bool(d.coords)} for d in devs],
+    })
