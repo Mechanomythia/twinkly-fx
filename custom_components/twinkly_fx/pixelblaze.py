@@ -108,13 +108,75 @@ class PixelblazeEngine:
                 await proc.wait()
 
 
+def _fit_cone(pts: list[tuple[float, float, float]]):
+    """Fit a cone to mapped LEDs (y up): centre, radius = a + b*y, apex height,
+    height per turn of the winding, and winding direction."""
+    n = len(pts)
+    cx = sum(p[0] for p in pts) / n
+    cz = sum(p[2] for p in pts) / n
+    ys = [p[1] for p in pts]
+    rs = [math.hypot(p[0] - cx, p[2] - cz) for p in pts]
+    my, mr = sum(ys) / n, sum(rs) / n
+    var = sum((y - my) ** 2 for y in ys) or 1e-9
+    b = sum((y - my) * (r - mr) for y, r in zip(ys, rs)) / var
+    a = mr - b * my
+    y_lo, y_hi = min(ys), max(ys)
+    apex = -a / b if b < -1e-6 else y_hi + (y_hi - y_lo) * 0.25
+    # winding: unwrap the angle along the string
+    turns, prev = 0.0, None
+    for p in pts:
+        ang = math.atan2(p[2] - cz, p[0] - cx)
+        if prev is not None:
+            d = (ang - prev + math.pi) % math.tau - math.pi
+            turns += d / math.tau
+        prev = ang
+    direction = 1.0 if turns >= 0 else -1.0
+    rise = abs(pts[-1][1] - pts[0][1])
+    pitch = rise / abs(turns) if abs(turns) >= 1 else (y_hi - y_lo) / 8 or 0.1
+    return cx, cz, a, b, y_lo, apex, pitch, direction
+
+
+def _helix(n: int, cone, y0: float, y1: float, phase: float) -> list[tuple[float, float, float]]:
+    """n LEDs evenly spaced along a conical helix from y0 up to y1."""
+    cx, cz, a, b, _, _, pitch, direction = cone
+    steps = 4000
+    turns = max(1.0, (y1 - y0) / pitch)
+    path, length, last = [], [0.0], None
+    for k in range(steps + 1):
+        f = k / steps
+        y = y0 + (y1 - y0) * f
+        r = max(0.0, a + b * y)
+        ang = phase + direction * math.tau * turns * f
+        p = (cx + r * math.cos(ang), y, cz + r * math.sin(ang))
+        if last is not None:
+            length.append(length[-1] + math.dist(p, last))
+        path.append(p)
+        last = p
+    total = length[-1] or 1.0
+    out, j = [], 0
+    for i in range(n):
+        target = total * (i + 0.5) / n
+        while j < steps and length[j + 1] < target:
+            j += 1
+        out.append(path[j])
+    return out
+
+
 def pixel_maps(devs, heights: dict[str, list[float]], angles: dict[str, list[float] | None]):
     """Pixelblaze world units (0..1 per axis, 'fill') for every LED, per string.
-    Uses the Twinkly 3D layout (y up); strings without one get a cone from height/angle."""
+    Uses the Twinkly 3D layout (y up). A string without one (Gen1 can't store a
+    layout) is wound as a helix on the cone fitted to the mapped strings: from the
+    bottom of the mapped LEDs up to the apex, interleaved with their winding."""
     raw: dict[str, list[tuple[float, float, float]]] = {}
+    mapped = [p for d in devs if d.coords for p in
+              [(c.get("x", 0.0), c.get("y", 0.0), c.get("z", 0.0)) for c in d.coords]]
+    cone = _fit_cone(mapped) if len(mapped) >= 20 else None
     for d in devs:
         if d.coords:
             raw[d.host] = [(c.get("x", 0.0), c.get("y", 0.0), c.get("z", 0.0)) for c in d.coords]
+        elif cone is not None:
+            y0, apex = cone[4], cone[5]
+            raw[d.host] = _helix(d.n, cone, y0, y0 + (apex - y0) * 0.97, math.pi)
         else:
             hs, an = heights[d.host], angles.get(d.host) or heights[d.host]
             raw[d.host] = [
