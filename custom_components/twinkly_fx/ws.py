@@ -71,7 +71,7 @@ def _preview(hass: HomeAssistant) -> Preview:
 
 @callback
 def async_register(hass: HomeAssistant) -> None:
-    for cmd in (ws_info, ws_save, ws_delete, ws_preview, ws_control, ws_pulse, ws_broadcast, ws_bench):
+    for cmd in (ws_info, ws_save, ws_delete, ws_preview, ws_control, ws_pulse, ws_broadcast, ws_bench, ws_layout):
         websocket_api.async_register_command(hass, cmd)
 
 
@@ -291,3 +291,29 @@ async def ws_bench(hass, connection, msg) -> None:
         "p50_ms": round(times[len(times) // 2], 2), "max_ms": round(times[-1], 2),
         "strings": [{"name": d.name, "leds": d.n, "layout": bool(d.coords)} for d in devs],
     })
+
+
+@websocket_api.websocket_command({vol.Required("type"): "twinkly_fx/layout", vol.Optional("entity_id"): [str]})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_layout(hass, connection, msg) -> None:
+    """Raw layout and group info per string, for diagnosing 3D maps."""
+    from . import _hosts_for  # noqa: PLC0415
+
+    runner = _runner(hass)
+    hosts = _hosts_for(hass, set(msg.get("entity_id") or twinkly_lights(hass)))
+    devs, _ = await runner.maps_for(hosts)
+    out = []
+    for d in devs:
+        row = {"name": d.name, "leds": d.n, "group": (d.info or {}).get("group"),
+               "gestalt_keys": sorted((d.info or {}).keys())}
+        for path in ("led/layout/full", "led/layout/full?aspectXY=0&aspectXZ=0"):
+            try:
+                lay = await d._req("GET", path)  # noqa: SLF001
+                coords = lay.get("coordinates") or []
+                row[path] = {k: v for k, v in lay.items() if k != "coordinates"} | {
+                    "count": len(coords), "first": coords[:2], "last": coords[-2:]}
+            except Exception as err:  # noqa: BLE001
+                row[path] = str(err)
+        out.append(row)
+    connection.send_result(msg["id"], out)
