@@ -54,6 +54,8 @@ from .device import TwinklyDevice, TwinklyFxError
 from . import ws
 from .pixelblaze import PatternError, PixelblazeEngine, pixel_maps
 from .store import PatternStore
+from .show_manager import ShowManager
+from . import show_ws
 from .effects import EFFECTS, MOVIES, LiveState, LiveTree, WarmTwinkle
 
 _LOGGER = logging.getLogger(__name__)
@@ -103,6 +105,18 @@ PATTERN_SCHEMA = cv.make_entity_service_schema(
 )
 
 PULSE_SCHEMA = vol.Schema({vol.Required("name"): cv.string})
+
+PLAY_SHOW_SCHEMA = cv.make_entity_service_schema(
+    {
+        vol.Required("show"): cv.string,
+        vol.Optional("start", default=0.0): vol.All(vol.Coerce(float), vol.Range(min=0, max=3600)),
+        vol.Optional("media", default=True): cv.boolean,
+        vol.Optional("wait", default=False): cv.boolean,
+        vol.Optional(ATTR_PALETTE): vol.Any(None, cv.string, list),
+    }
+)
+STOP_SHOW_SCHEMA = vol.Schema({vol.Optional("stop_media", default=True): cv.boolean})
+HUE_PAIR_SCHEMA = vol.Schema({vol.Optional("host"): cv.string})
 
 
 UPLOAD_SCHEMA = cv.make_entity_service_schema(
@@ -579,6 +593,7 @@ async def _setup_panel(hass: HomeAssistant) -> None:
             [StaticPathConfig(STATIC_URL, str(Path(__file__).parent / "frontend"), cache_headers=False)]
         )
         ws.async_register(hass)
+        show_ws.async_register(hass)
         data["static"] = True
     version = (await hass.async_add_executor_job(
         (Path(__file__).parent / "manifest.json").read_text
@@ -601,6 +616,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     runner.store = PatternStore(hass)
     await runner.store.async_load()
     hass.data.setdefault(DOMAIN, {})["runner"] = runner
+    shows = ShowManager(hass, runner)
+    await shows.async_load()
+    hass.data[DOMAIN]["shows"] = shows
     await _setup_panel(hass)
 
     async def handle_play(call: ServiceCall) -> None:
@@ -657,16 +675,45 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.services.async_register(DOMAIN, "play_pattern", handle_pattern, schema=PATTERN_SCHEMA)
     hass.services.async_register(DOMAIN, "stop_pattern", handle_stop_pattern)
     hass.services.async_register(DOMAIN, "pulse", handle_pulse, schema=PULSE_SCHEMA)
+
+    async def handle_play_show(call: ServiceCall) -> None:
+        ents = _target_entities(hass, call)
+        hosts = _hosts_for(hass, ents or set(ws.twinkly_lights(hass)))
+        await shows.play(
+            call.data["show"], hosts, call.data["start"], call.data["media"],
+            _palette(call.data.get(ATTR_PALETTE)), call.data["wait"],
+        )
+
+    async def handle_stop_show(call: ServiceCall) -> None:
+        await shows.stop(call.data["stop_media"])
+
+    async def handle_hue_pair(call: ServiceCall) -> None:
+        from homeassistant.components import persistent_notification
+
+        ok = await shows.hue.pair(call.data.get("host"))
+        persistent_notification.async_create(
+            hass,
+            "Paired with the Hue bridge: shows can now stream to your entertainment areas."
+            if ok else "Hue pairing timed out: nobody pressed the bridge's link button within 90 s.",
+            title="Twinkly FX", notification_id="twinkly_fx_hue_pair",
+        )
+
+    hass.services.async_register(DOMAIN, "play_show", handle_play_show, schema=PLAY_SHOW_SCHEMA)
+    hass.services.async_register(DOMAIN, "stop_show", handle_stop_show, schema=STOP_SHOW_SCHEMA)
+    hass.services.async_register(DOMAIN, "hue_pair", handle_hue_pair, schema=HUE_PAIR_SCHEMA)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    shows = hass.data.get(DOMAIN, {}).pop("shows", None)
+    if shows:
+        await shows.stop()
     await entry.runtime_data.stop()
     hass.services.async_remove(DOMAIN, SERVICE_PLAY)
     hass.services.async_remove(DOMAIN, SERVICE_DIAL)
     hass.services.async_remove(DOMAIN, SERVICE_STOP)
     hass.services.async_remove(DOMAIN, SERVICE_UPLOAD_MOVIE)
-    for name in ("play_pattern", "stop_pattern", "pulse"):
+    for name in ("play_pattern", "stop_pattern", "pulse", "play_show", "stop_show", "hue_pair"):
         hass.services.async_remove(DOMAIN, name)
     if entry.runtime_data.bindings:
         entry.runtime_data.bindings.close()

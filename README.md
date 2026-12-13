@@ -146,3 +146,35 @@ Effects live in `custom_components/twinkly_fx/effects.py`. Each gets per-string 
 
 - `tools/twinkly_mvp.py` — standalone test script (stdlib only), run on the same network.
 - `tests/e2e_fake_devices.py` — end-to-end test against fake Gen1/Gen2 devices on loopback.
+
+## Shows (music-synced light shows)
+
+Tree FX → **🎵 Shows** is a timeline editor: two lanes of cues (the tree, and a Hue entertainment
+area) on top of the song's waveform, beat grid and markers. Drag cues to move them, drag their
+ends to trim (snaps to markers), double-click a lane to add one. **Preview** plays the song in the
+browser and draws the lights in the panel; **Play on lights** runs the real thing from the cursor.
+Edits apply live while a show plays.
+
+```yaml
+action: twinkly_fx.play_show
+data:
+  show: "Christmas Eve / Sarajevo"
+  palette: "{{ states('input_text.tree_palette') }}"  # so the end crossfades into the tree's movie
+  wait: true          # in a script: continue when the show is over
+```
+
+`twinkly_fx.stop_show` stops it (and the music). The show also ends when the music stops.
+
+Every effect works on both lanes: each light is a point with a height and an angle around the
+centre (the trunk for the tree, the middle of the room for Hue, from the positions you gave the
+lights in the entertainment area). Effects: solid, sparkle, rise, flash, spiral, wave, chase,
+strobe, twinkle. Effects that follow the music fire on marker tracks (`beat`, `bar`, or your own)
+and can react to the song's loudness (`react`: low / mid / high / all).
+
+**Hue:** streaming needs its own key from the bridge. Run `twinkly_fx.hue_pair` and press the
+bridge's link button within 90 s. Make an entertainment area in the Hue app with the lights you
+want in the show and put its name in the show settings. Home Assistant's Hue integration can't
+stream, so Twinkly FX talks DTLS to the bridge itself (no extra dependencies).
+
+**Sync:** the show starts its clock when the speaker reports *playing*. If the lights run early or
+late compared with what you hear, change **Latency** in the editor (seconds; positive = lights later).

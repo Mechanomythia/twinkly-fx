@@ -1,0 +1,291 @@
+"""Plays shows: tree through FxRunner, Hue through HueEntertainment, music through a
+media_player, all on one clock. Also keeps the saved shows and the editor's preview."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+import copy
+import json
+import logging
+from pathlib import Path
+import time
+import uuid
+
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.storage import Store
+
+from .hue_ent import HueEntertainment
+from .show import (
+    LaneRenderer,
+    ShowPlayer,
+    ShowTreeFx,
+    Timeline,
+    hue_points,
+    tree_points,
+    wait_for_playing,
+)
+
+_LOGGER = logging.getLogger(__name__)
+STORAGE_KEY = "twinkly_fx.shows"
+HUE_FPS = 50
+SHOWS_DIR = Path(__file__).parent / "shows"
+
+
+class ShowStore:
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+        self._store = Store(hass, 1, STORAGE_KEY)
+        self.shows: dict[str, dict] = {}
+
+    async def async_load(self) -> None:
+        data = await self._store.async_load()
+        self.shows = (data or {}).get("shows", {})
+        # bundled shows: added once (by id), never overwritten after the user edits them
+        bundled = await self.hass.async_add_executor_job(self._bundled)
+        added = False
+        for show in bundled:
+            if show["id"] not in self.shows:
+                self.shows[show["id"]] = show
+                added = True
+        if added or data is None:
+            await self._save()
+
+    @staticmethod
+    def _bundled() -> list[dict]:
+        out = []
+        if SHOWS_DIR.is_dir():
+            for f in sorted(SHOWS_DIR.glob("*.json")):
+                out.append(json.loads(f.read_text()))
+        return out
+
+    async def _save(self) -> None:
+        await self._store.async_save({"shows": self.shows})
+
+    def find(self, ref: str) -> dict | None:
+        if ref in self.shows:
+            return self.shows[ref]
+        low = ref.strip().lower()
+        return next((s for s in self.shows.values() if s.get("name", "").lower() == low), None)
+
+    async def save(self, show: dict) -> dict:
+        show = dict(show)
+        show["id"] = show.get("id") or uuid.uuid4().hex[:10]
+        show["updated"] = time.time()
+        self.shows[show["id"]] = show
+        await self._save()
+        return show
+
+    async def delete(self, sid: str) -> None:
+        self.shows.pop(sid, None)
+        await self._save()
+
+
+class ShowManager:
+    def __init__(self, hass: HomeAssistant, runner) -> None:
+        self.hass = hass
+        self.runner = runner
+        self.store = ShowStore(hass)
+        self.hue = HueEntertainment(hass)
+        self.player: ShowPlayer | None = None
+        self.show_id: str | None = None
+        self.media_entity: str | None = None
+        self.task: asyncio.Task | None = None
+        self.hue_task: asyncio.Task | None = None
+        self.last_error: str | None = None
+        # editor preview (no devices)
+        self.preview_show: dict | None = None
+        self.preview_tree: dict[str, LaneRenderer] = {}
+        self.preview_hue: LaneRenderer | None = None
+        self.preview_points: dict | None = None
+        self.preview_last_t: float | None = None
+
+    async def async_load(self) -> None:
+        await self.store.async_load()
+        await self.hue.async_load()
+
+    # ------------------------------------------------------------ playing
+    async def play(
+        self, ref: str, hosts: list[str], start: float = 0.0, media: bool = True,
+        palette=None, wait: bool = False,
+    ) -> None:
+        show = self.store.find(ref)
+        if show is None:
+            raise HomeAssistantError(f"No show called '{ref}'")
+        await self.stop(stop_media=False)
+        loop = asyncio.get_running_loop()
+        player = ShowPlayer(copy.deepcopy(show), loop.time)
+        self.player, self.show_id, self.last_error = player, show["id"], None
+
+        # Hue first (slowest to set up); a failure leaves the tree-only show running
+        area = (show.get("hue") or {}).get("area")
+        if area and self.hue.paired:
+            try:
+                player.hue_channels = await self.hue.start(area)
+                self.hue_task = self.hass.async_create_background_task(
+                    self._hue_loop(player), "twinkly_fx_show_hue"
+                )
+            except HomeAssistantError as err:
+                self.last_error = str(err)
+                _LOGGER.warning("Show without Hue: %s", err)
+
+        if hosts:
+            _, maps = await self.runner.maps_for(hosts)
+            strings = tree_points(maps)
+            await self.runner._start(  # noqa: SLF001 - same package
+                hosts, False, lambda devs: ShowTreeFx(player, strings, palette), "show"
+            )
+        await asyncio.sleep(0.4)   # let the tree and Hue go dark before the music starts
+
+        m = show.get("media") or {}
+        ent = m.get("entity_id")
+        if media and ent and m.get("content_id"):
+            self.media_entity = ent
+            if m.get("volume") is not None:
+                with suppress(Exception):
+                    await self.hass.services.async_call(
+                        "media_player", "volume_set", {"entity_id": ent, "volume_level": float(m["volume"])},
+                        blocking=True,
+                    )
+            await self.hass.services.async_call(
+                "media_player", "play_media",
+                {"entity_id": ent, "media_content_id": m["content_id"],
+                 "media_content_type": m.get("content_type", "music")},
+                blocking=True,
+            )
+            pos = await wait_for_playing(self.hass, ent)
+            if pos is None:
+                self.last_error = f"{ent} did not start playing"
+                _LOGGER.warning("Show: %s; running the lights on their own", self.last_error)
+                player.clock.start_at(start)
+            else:
+                if start > 0.5:
+                    await self.hass.services.async_call(
+                        "media_player", "media_seek", {"entity_id": ent, "seek_position": start}, blocking=True,
+                    )
+                    await asyncio.sleep(0.25)
+                    p2 = await wait_for_playing(self.hass, ent, 3.0)
+                    pos = p2 if p2 is not None and p2 >= start - 1 else start
+                player.clock.start_at(pos)
+        else:
+            self.media_entity = None
+            player.clock.start_at(start)
+
+        self.task = self.hass.async_create_background_task(self._watch(player), "twinkly_fx_show")
+        if wait:
+            with suppress(asyncio.CancelledError):
+                await asyncio.shield(self.task)
+
+    async def _watch(self, player: ShowPlayer) -> None:
+        """End the show at the end of the song, or when someone stops the music."""
+        dur = float(player.show.get("duration", 0)) + 0.3
+        grace = asyncio.get_running_loop().time() + 3.0
+        while not player.finished:
+            await asyncio.sleep(0.1)
+            t = player.clock.t()
+            if t is not None and t >= dur:
+                break
+            if self.media_entity and asyncio.get_running_loop().time() > grace:
+                st = self.hass.states.get(self.media_entity)
+                if st is None or st.state in ("idle", "off", "paused", "standby"):
+                    _LOGGER.debug("music stopped (%s): ending the show", st and st.state)
+                    break
+        await self._finish(player)
+
+    async def _finish(self, player: ShowPlayer) -> None:
+        player.finished = True
+        if self.hue_task and not self.hue_task.done():
+            self.hue_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.hue_task
+        self.hue_task = None
+        await self.hue.stop()
+
+    async def _hue_loop(self, player: ShowPlayer) -> None:
+        loop = asyncio.get_running_loop()
+        start, n = loop.time(), 0
+        while not player.finished:
+            self.hue.send(player.hue_frame())
+            n += 1
+            await asyncio.sleep(max(0.0, start + n / HUE_FPS - loop.time()))
+
+    async def stop(self, stop_media: bool = True) -> None:
+        player = self.player
+        if player is None:
+            return
+        if self.task and not self.task.done():
+            self.task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.task
+        await self._finish(player)
+        if stop_media and self.media_entity:
+            with suppress(Exception):
+                await self.hass.services.async_call(
+                    "media_player", "media_stop", {"entity_id": self.media_entity}, blocking=True
+                )
+        self.media_entity = None
+
+    def status(self) -> dict:
+        p = self.player
+        playing = bool(p and not p.finished and p.clock.anchor is not None)
+        return {
+            "playing": playing,
+            "show_id": self.show_id if playing else None,
+            "t": p.clock.t() if playing else None,
+            "error": self.last_error,
+            "hue": {"paired": self.hue.paired, "pairing": self.hue.pairing, "streaming": bool(self.hue.dtls)},
+        }
+
+    def live_update(self, show: dict) -> None:
+        if self.player and not self.player.finished and self.show_id == show.get("id"):
+            self.player.update_show(copy.deepcopy(show))
+
+    # ------------------------------------------------------------ editor preview
+    async def preview_setup(self, hosts: list[str], area: str | None) -> dict:
+        """Points for the editor's preview: tree LEDs (0..1, y up) and Hue channels."""
+        tree: dict[str, list] = {}
+        if hosts:
+            _, maps = await self.runner.maps_for(hosts)
+            tree = {k: [list(p) for p in v] for k, v in maps.items()}
+        hue: list[dict] = []
+        if area and self.hue.paired:
+            try:
+                hue = (await self.hue.find_area(area))["channels"]
+            except HomeAssistantError as err:
+                self.last_error = str(err)
+        self.preview_points = {"tree": tree, "hue": hue}
+        self.preview_tree, self.preview_hue = {}, None
+        return self.preview_points
+
+    def preview_draft(self, show: dict) -> None:
+        self.preview_show = show
+        self.preview_tree, self.preview_hue = {}, None
+
+    def preview_frame(self, t: float) -> dict:
+        show, pts = self.preview_show, self.preview_points
+        if not show or pts is None:
+            return {"tree": {}, "hue": []}
+        if self.preview_last_t is not None and (t < self.preview_last_t - 0.05 or t > self.preview_last_t + 1.0):
+            self.preview_tree, self.preview_hue = {}, None   # seek: restart stateful effects
+        self.preview_last_t = t
+        tl = None
+        if not self.preview_tree and pts["tree"]:
+            tl = Timeline(show)
+            self.preview_tree = {
+                k: LaneRenderer(show, "tree", tree_points({k: v})[k], tl, k) for k, v in pts["tree"].items()
+            }
+        if self.preview_hue is None and pts["hue"]:
+            self.preview_hue = LaneRenderer(show, "hue", hue_points(pts["hue"]), tl or Timeline(show), "hue")
+        return {
+            "tree": {k: _hex(r.render(t)) for k, r in self.preview_tree.items()},
+            "hue": [_hex1(c) for c in self.preview_hue.render(t)] if self.preview_hue else [],
+        }
+
+
+def _hex1(c) -> str:
+    return "%02x%02x%02x" % (int(c[0]), int(c[1]), int(c[2]))
+
+
+def _hex(cols) -> str:
+    return "".join(_hex1(c) for c in cols)

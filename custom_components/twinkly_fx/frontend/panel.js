@@ -2,7 +2,7 @@
 // No build step, no external downloads: one web component.
 
 const CSS = `
-:host { display:block; height:100%; background:var(--primary-background-color); color:var(--primary-text-color);
+:host { display:block; position:relative; height:100%; background:var(--primary-background-color); color:var(--primary-text-color);
   font-family:var(--paper-font-body1_-_font-family, Roboto, sans-serif); }
 .wrap { display:grid; grid-template-columns: 220px minmax(320px, 1fr) minmax(320px, 1fr); grid-template-rows: auto 1fr;
   height:100%; box-sizing:border-box; }
@@ -88,6 +88,7 @@ class TwinklyFxPanel extends HTMLElement {
           <button id="run" class="primary" title="Ctrl+Enter">▶ Preview</button>
           <button id="save" title="Ctrl+S">Save</button>
           <button id="live" title="Put this pattern on the tree">Broadcast to tree</button>
+          <button id="shows" title="Music-synced light shows">🎵 Shows</button>
         </header>
         <div class="side">
           <button id="new" style="width:100%">+ New pattern</button>
@@ -133,6 +134,7 @@ class TwinklyFxPanel extends HTMLElement {
     $("live").onclick = () => this._toggleLive();
     $("new").onclick = () => this._open({ id: null, name: "New pattern", source: TEMPLATE, bindings: {}, controls: {} });
     $("del").onclick = () => this._delete();
+    $("shows").onclick = () => this._openShows();
     $("addb").onclick = () => { this._bindRows().push(["", "", "", ""]); this._renderBinds(this._bindRows()); };
     this._canvas();
     const info = await this.hass.callWS({ type: "twinkly_fx/info" });
@@ -447,5 +449,16 @@ class TwinklyFxPanel extends HTMLElement {
     setTimeout(() => { if (s.textContent === t) s.textContent = old; }, 1200);
   }
 }
+
+TwinklyFxPanel.prototype._openShows = async function () {
+  await import(new URL("./shows.js" + new URL(import.meta.url).search, import.meta.url).href);
+  if (!this._shows) {
+    this._shows = document.createElement("twinkly-fx-shows");
+    this._shows.addEventListener("close", () => { this._shows.hidden = true; });
+    this.shadowRoot.appendChild(this._shows);
+  }
+  this._shows.hidden = false;
+  this._shows.hass = this.hass;
+};
 
 customElements.define("twinkly-fx-panel", TwinklyFxPanel);

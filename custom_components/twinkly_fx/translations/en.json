@@ -112,6 +112,52 @@
           "description": "Binding name, e.g. ding."
         }
       }
+    },
+    "play_show": {
+      "name": "Play show",
+      "description": "Plays a light show from the Tree FX panel: the song on its speaker, with the tree and a Hue entertainment area in sync.",
+      "fields": {
+        "show": {
+          "name": "Show",
+          "description": "Name or id of the show."
+        },
+        "start": {
+          "name": "Start at",
+          "description": "Song position to start from, in seconds."
+        },
+        "media": {
+          "name": "Play the music",
+          "description": "Off: run the lights alone, on their own clock."
+        },
+        "wait": {
+          "name": "Wait until done",
+          "description": "Keep this action running until the show ends (handy in scripts)."
+        },
+        "palette": {
+          "name": "Palette",
+          "description": "Colours of the tree's movie, so the end of the show crossfades into it."
+        }
+      }
+    },
+    "stop_show": {
+      "name": "Stop show",
+      "description": "Stops the running show.",
+      "fields": {
+        "stop_media": {
+          "name": "Stop the music",
+          "description": "Also stop the speaker."
+        }
+      }
+    },
+    "hue_pair": {
+      "name": "Pair Hue bridge",
+      "description": "Pairs Twinkly FX with your Hue bridge for entertainment streaming. Press the bridge's link button within 90 seconds.",
+      "fields": {
+        "host": {
+          "name": "Bridge address",
+          "description": "Leave empty to use the bridge from the Hue integration."
+        }
+      }
     }
   }
 }

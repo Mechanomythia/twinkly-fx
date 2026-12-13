@@ -142,3 +142,50 @@ pulse:
       example: ding
       selector:
         text:
+
+play_show:
+  target:
+    entity:
+      integration: twinkly
+      domain: light
+  fields:
+    show:
+      required: true
+      example: "Christmas Eve / Sarajevo"
+      selector:
+        text:
+    start:
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 3600
+          step: 0.1
+          unit_of_measurement: s
+          mode: box
+    media:
+      default: true
+      selector:
+        boolean:
+    wait:
+      default: false
+      selector:
+        boolean:
+    palette:
+      example: "red, green, gold"
+      selector:
+        text:
+
+stop_show:
+  fields:
+    stop_media:
+      default: true
+      selector:
+        boolean:
+
+hue_pair:
+  fields:
+    host:
+      example: "192.168.1.20"
+      selector:
+        text:
