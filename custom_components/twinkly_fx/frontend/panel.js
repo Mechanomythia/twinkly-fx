@@ -138,7 +138,10 @@ class TwinklyFxPanel extends HTMLElement {
     const info = await this.hass.callWS({ type: "twinkly_fx/info" });
     this._patterns = info.patterns;
     this._lights = info.lights;
-    this._chosen = new Set(info.lights);
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem("twinkly_fx.lights")); } catch (e) { /* none */ }
+    const keep = Array.isArray(saved) ? saved.filter((e) => info.lights.includes(e)) : [];
+    this._chosen = new Set(keep.length ? keep : info.lights);
     this._live = info.status.pattern_live;
     this._liveBtn();
     this._renderLights();
@@ -257,7 +260,11 @@ class TwinklyFxPanel extends HTMLElement {
       const l = document.createElement("label");
       const st = this.hass.states[e];
       l.innerHTML = `<input type="checkbox" ${this._chosen.has(e) ? "checked" : ""}> ${(st && st.attributes.friendly_name) || e}`;
-      l.querySelector("input").onchange = (ev) => { ev.target.checked ? this._chosen.add(e) : this._chosen.delete(e); this._run(); };
+      l.querySelector("input").onchange = (ev) => {
+        ev.target.checked ? this._chosen.add(e) : this._chosen.delete(e);
+        localStorage.setItem("twinkly_fx.lights", JSON.stringify([...this._chosen]));
+        this._run();
+      };
       d.appendChild(l);
     }
   }
