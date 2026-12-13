@@ -25,3 +25,4 @@ MOVIE_FADE = 1.2              # s, crossfade into our own movie
 BLACK_FADE = 0.6              # s, fade to black before another mode
 FADE_IN = 1.0                 # s, brightness fade-in of that other mode
 FADE_IN_STEPS = 10
+WATCH_INTERVAL = 1.5          # s, token/mode check while streaming

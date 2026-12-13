@@ -41,6 +41,10 @@ class TwinklyDevice:
         self.proto = 3
         self.coords: list[dict] | None = None
         self._ready = False
+        # The core Twinkly integration's ttls client for this host, if any. A string
+        # keeps one valid token: whoever logs in last kills the other's token, and a
+        # dead token makes realtime frames vanish silently. So we share theirs.
+        self.shared = None
 
     # ---------- HTTP ----------
     async def _http(self, method: str, path: str, body=None, token: str | None = None):
@@ -59,7 +63,27 @@ class TwinklyDevice:
             raise TwinklyFxError(f"{self.host} {path}: {err}") from err
         return status, data or {}
 
+    def _sync_shared(self) -> None:
+        """Adopt the core integration's token when it has a different one."""
+        tok = getattr(self.shared, "_token", None)
+        if tok and tok != self._token:
+            self._token = tok
+            self._raw_token = base64.b64decode(tok)
+            exp = getattr(self.shared, "_expires", None)
+            left = (exp - time.time()) if exp else 14400.0
+            self._expires = time.monotonic() + left
+
     async def _login(self) -> None:
+        if self.shared is not None:
+            try:
+                await self.shared.refresh_token()
+            except Exception as err:  # noqa: BLE001 - ttls raises its own and aiohttp errors
+                _LOGGER.debug("%s: shared login failed (%s), using our own", self.host, err)
+            else:
+                self._token = None
+                self._sync_shared()
+                if self._token:
+                    return
         challenge = base64.b64encode(os.urandom(32)).decode()
         status, data = await self._http("POST", "login", {"challenge": challenge})
         if status != 200 or "authentication_token" not in data:
@@ -78,6 +102,7 @@ class TwinklyDevice:
         """Authenticated request; re-login once on 401 (the core Twinkly integration
         logging in can invalidate our token)."""
         for attempt in (1, 2):
+            self._sync_shared()
             if not self._token or time.monotonic() > self._expires - 60:
                 await self._login()
             status, data = await self._http(method, path, body, self._token)
@@ -117,6 +142,7 @@ class TwinklyDevice:
 
     async def _post_bytes(self, path: str, payload: bytes):
         for attempt in (1, 2):
+            self._sync_shared()
             if not self._token or time.monotonic() > self._expires - 60:
                 await self._login()
             try:
@@ -208,6 +234,7 @@ class TwinklyDevice:
 
     # ---------- realtime ----------
     def send(self, sock: socket.socket, pixels: list[tuple[int, int, int]]) -> None:
+        self._sync_shared()
         pad = b"\x00" * (self.bpl - 3)
         frame = b"".join(bytes(p) + pad for p in pixels)
         try:

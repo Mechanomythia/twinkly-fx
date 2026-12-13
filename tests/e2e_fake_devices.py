@@ -156,6 +156,27 @@ async def main():
     fakes[1].movie_name = "Merle"; fakes[1].modes.clear(); fakes[1].brights.clear()
     await fx.play([fakes[1].ip], "sparkle_wave", 0.5, True); await fx.task
     print(f"run9 gen2 merle: modes={fakes[1].modes} max={max(fakes[1].last)} brights={fakes[1].brights}")
+
+    # 10. token killed mid-stream (another client logged in): watchdog re-logs in, frames recover
+    fakes[1].movie_name = "Warm twinkle"
+    for f in fakes: f.frames = 0; f.bad = 0
+    await fx.play(hosts, "sparkle_wave", 5.0, True)
+    await asyncio.sleep(1.0)
+    fakes[1].token = base64.b64encode(b"OTHERAPP").decode()
+    await asyncio.sleep(1.0); bad_mid = fakes[1].bad
+    await asyncio.sleep(2.5); good_late = fakes[1].frames
+    await fx.task
+    print(f"run10 gen2: bad frames while token dead={bad_mid}, good frames total={good_late}, bad after recovery={fakes[1].bad - bad_mid}")
+    # 11. shared core client: we use its token and log in through it
+    import time as _t
+    class Core:
+        def __init__(s, f): s.f, s._token, s._expires, s.logins = f, f.token, _t.time() + 1000, 0
+        async def refresh_token(s): s.logins += 1; s._token = s.f.token; s._expires = _t.time() + 1000
+    core = Core(fakes[1]); fx._core_client = lambda h: core if h == fakes[1].ip else None
+    fakes[1].token = base64.b64encode(b"COREAPP1").decode(); core._token = fakes[1].token
+    fakes[1].frames = fakes[1].bad = 0
+    await fx.play(hosts, "sparkle_wave", 1.0, True); await fx.task
+    print(f"run11 shared: frames={fakes[1].frames} bad={fakes[1].bad} core logins={core.logins} our token==core={fx.devices[fakes[1].ip]._token == core._token}")
     await sess.close(); await hass.async_stop()
 
 asyncio.run(main())

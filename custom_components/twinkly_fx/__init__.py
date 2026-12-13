@@ -44,6 +44,7 @@ from .const import (
     SERVICE_PLAY,
     SERVICE_STOP,
     SERVICE_UPLOAD_MOVIE,
+    WATCH_INTERVAL,
 )
 from .device import TwinklyDevice, TwinklyFxError
 from .effects import EFFECTS, MOVIES, DialState, DialSwoosh, WarmTwinkle
@@ -191,7 +192,33 @@ class FxRunner:
     def _device(self, host: str) -> TwinklyDevice:
         if host not in self.devices:
             self.devices[host] = TwinklyDevice(self.hass, host)
-        return self.devices[host]
+        dev = self.devices[host]
+        dev.shared = self._core_client(host)  # re-read: the core entry may have reloaded
+        return dev
+
+    def _core_client(self, host: str):
+        entries = getattr(self.hass, "config_entries", None)
+        for entry in entries.async_entries("twinkly") if entries else ():
+            if entry.data.get(CONF_HOST) == host:
+                return getattr(getattr(entry, "runtime_data", None), "client", None)
+        return None
+
+    async def _watch(self, devs: list[TwinklyDevice]) -> None:
+        """While an effect streams: keep the tokens valid (a 401 re-logs in, and the
+        UDP frames pick up the new token) and put a string that dropped out of
+        realtime (rt timeout, group sync) back in. A string switched off stays off."""
+        while True:
+            await asyncio.sleep(WATCH_INTERVAL)
+            for d in devs:
+                try:
+                    mode = await d.get_mode()
+                    if mode == "off":
+                        self.saved_modes[d.host] = "off"
+                    elif mode != "rt":
+                        _LOGGER.debug("%s left realtime (%s), back in", d.name, mode)
+                        await d.set_mode("rt")
+                except TwinklyFxError as err:
+                    _LOGGER.debug("watch %s: %s", d.host, err)
 
     async def play(
         self, hosts: list[str], effect: str, duration: float, only_if_on: bool, palette=None
@@ -306,9 +333,10 @@ class FxRunner:
     async def _run(self, devs: list[TwinklyDevice], fx, name: str) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setblocking(False)
+        watch = None
         try:
-            for d in devs:
-                await d.set_mode("rt")
+            await asyncio.gather(*(d.set_mode("rt") for d in devs))
+            watch = self.hass.async_create_background_task(self._watch(devs), f"{DOMAIN}_watch")
 
             fps = getattr(fx, "fps", FPS)
             loop = asyncio.get_running_loop()
@@ -323,13 +351,15 @@ class FxRunner:
         except TwinklyFxError as err:
             _LOGGER.warning("Effect %s failed: %s", name, err)
         finally:
+            if watch is not None:
+                watch.cancel()
             sock.close()
             state = getattr(fx, "state", None)
             if state is not None:
                 state.ended = True
             if not self._superseded:
-                for host in list(self.saved_modes):
-                    await self._restore_one(host)
+                # together, so a sync group starts its movie at the same moment
+                await asyncio.gather(*(self._restore_one(h) for h in list(self.saved_modes)))
 
     async def _handover(self, devs: list[TwinklyDevice], fx, sock, t_end: float, fps: int) -> None:
         """Fade the end of an effect into what the strings show next.

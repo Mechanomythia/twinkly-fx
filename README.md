@@ -77,6 +77,16 @@ Every effect ends with a fade instead of a snap:
 - **Anything else** (another movie, a colour, an effect): fade to black in 0.6 s, switch mode
   at brightness 0, then fade the brightness back up in 1 s.
 
+## Tokens and groups
+
+A Twinkly keeps one login token: whoever logs in last invalidates the other, and realtime
+frames sent with a dead token are dropped without an error (the string just stops). So
+Twinkly FX borrows the token of Home Assistant's own Twinkly integration for the same host,
+and while an effect streams it checks every 1.5 s that each string is still in realtime mode
+with a valid token (re-logging in, or putting a string that a sync group or timeout pulled
+out of realtime back in). Strings are switched back together, so a sync group (master +
+slave) restarts its movie at the same moment.
+
 ## Effects
 
 Effects live in `custom_components/twinkly_fx/effects.py`. Each gets per-string LED heights
