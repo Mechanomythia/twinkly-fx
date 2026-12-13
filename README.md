@@ -98,6 +98,44 @@ with a valid token (re-logging in, or putting a string that a sync group or time
 out of realtime back in). Strings are switched back together, so a sync group (master +
 slave) restarts its movie at the same moment.
 
+## Patterns (Pixelblaze language)
+
+**Tree FX** in the sidebar (admins only) is an editor for patterns written in the
+[Pixelblaze](https://github.com/simap/pixelblaze/blob/master/README.expressions.md) language:
+`render3D(index, x, y, z)` / `render2D` / `render`, `beforeRender(delta)`, `hsv`, `rgb`, `wave`,
+`time`, `perlin*`, palettes, transforms, arrays and UI controls (`sliderX`, `toggleX`, `triggerX`,
+`hsvPickerX`, `rgbPickerX`, `inputNumberX`). `x, y, z` are 0..1 over the tree from the Twinkly 3D
+layout, `y` up. Numbers are floats, not 16.16 fixed point, so bit tricks can differ.
+
+The preview is rendered by the same engine as the tree and streamed to the browser.
+**Broadcast to tree** puts the pattern into the live scene: it replaces the base twinkle,
+while the dial swoosh and click waves still run on top; the hand-back to the movie is unchanged.
+
+Patterns run in Duktape (`dukpy`) in a separate process, so pattern code never runs in Home
+Assistant's event loop; a frame slower than 0.5 s (endless loop) kills the worker and the tree
+falls back to the base twinkle.
+
+### Home Assistant bindings
+
+A binding turns an entity into a global variable of the pattern, updated every frame:
+
+```yaml
+action: twinkly_fx.play_pattern
+target:
+  entity_id: [light.gen1, light.gen2]
+data:
+  pattern: Cold outside            # a saved pattern's name, or the source itself
+  bindings:
+    temp: sensor.outdoor_temperature                                   # state as a number
+    ding: {entity: binary_sensor.doorbell, pulse: 3, to: "on"}         # 1 -> 0 over 3 s per ring
+  controls: {sliderStripes: 0.4}
+  duration: 0                      # 0 = until twinkly_fx.stop_pattern
+```
+
+States become numbers: numeric states as is, `on/open/playing/home/...` = 1, other text = 0.
+`twinkly_fx.pulse` fires a pulse binding by hand; `twinkly_fx.stop_pattern` fades back to the
+base twinkle (then the usual linger and handover).
+
 ## Effects
 
 Effects live in `custom_components/twinkly_fx/effects.py`. Each gets per-string LED heights

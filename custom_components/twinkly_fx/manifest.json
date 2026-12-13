@@ -4,13 +4,19 @@
   "codeowners": [],
   "config_flow": true,
   "dependencies": [
-    "twinkly"
+    "twinkly",
+    "http",
+    "frontend",
+    "panel_custom",
+    "websocket_api"
   ],
   "documentation": "https://github.com/Mechanomythia/twinkly-fx",
   "issue_tracker": "https://github.com/Mechanomythia/twinkly-fx/issues",
   "integration_type": "service",
   "iot_class": "local_push",
-  "requirements": [],
+  "requirements": [
+    "dukpy==0.6.0"
+  ],
   "single_config_entry": true,
-  "version": "0.6.0"
+  "version": "0.7.0"
 }

@@ -97,3 +97,48 @@ upload_movie:
       selector:
         text:
 
+play_pattern:
+  target:
+    entity:
+      integration: twinkly
+      domain: light
+  fields:
+    pattern:
+      required: true
+      example: "hsv(a + t * 0.1, 1, wave(h * 3 - t))"
+      selector:
+        text:
+          multiline: true
+    bindings:
+      example: '{"temp": "sensor.outdoor_temperature", "ding": {"entity": "binary_sensor.doorbell", "pulse": 3}}'
+      selector:
+        object:
+    duration:
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 86400
+          unit_of_measurement: s
+          mode: box
+    only_if_on:
+      default: true
+      selector:
+        boolean:
+    linger:
+      default: 300
+      selector:
+        number:
+          min: 0
+          max: 3600
+          step: 5
+          unit_of_measurement: s
+          mode: slider
+stop_pattern:
+pulse:
+  fields:
+    name:
+      required: true
+      example: ding
+      selector:
+        text:

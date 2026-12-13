@@ -72,6 +72,46 @@
           "description": "Base colours, comma separated: names (red, gold), hex (#ffaa00) or 'r g b'. Each LED gets one colour and keeps the subtle twinkle. Empty: warm yellow."
         }
       }
+    },
+    "play_pattern": {
+      "name": "Play pattern",
+      "description": "Runs a math pattern on the tree as part of the live scene (dial and waves still work on top). Every LED evaluates the formula 30 times a second.",
+      "fields": {
+        "pattern": {
+          "name": "Pattern",
+          "description": "Formula lines; the last line is the colour, e.g. hsv(a + t * 0.1, 1, wave(h * 3 - t)). Variables: t, h, a, x, y, z, i, n, r and your bindings."
+        },
+        "bindings": {
+          "name": "Bindings",
+          "description": "Pattern variable -> entity. A plain entity id gives its state as a number; {entity, pulse: seconds} gives 1 fading to 0 on each change."
+        },
+        "duration": {
+          "name": "Duration",
+          "description": "Seconds before the pattern fades back to the base twinkle. 0 = until stop_pattern."
+        },
+        "only_if_on": {
+          "name": "Only if on",
+          "description": "Skip lights that are currently off."
+        },
+        "linger": {
+          "name": "Linger",
+          "description": "Seconds the tree stays live after the pattern ends, before it hands back to the movie."
+        }
+      }
+    },
+    "stop_pattern": {
+      "name": "Stop pattern",
+      "description": "Fades the running pattern back to the base twinkle."
+    },
+    "pulse": {
+      "name": "Pulse",
+      "description": "Fires a pulse binding of the running pattern by hand.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "Binding name, e.g. ding."
+        }
+      }
     }
   }
 }

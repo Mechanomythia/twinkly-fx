@@ -195,4 +195,5 @@ async def main():
     print(f"run13 linger=4: session {asyncio.get_running_loop().time()-t0:.1f}s, modes={fakes[1].modes[-2:]}")
     await sess.close(); await hass.async_stop()
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

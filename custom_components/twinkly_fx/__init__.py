@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from pathlib import Path
 import logging
 import math
 import socket
@@ -48,7 +49,11 @@ from .const import (
     SERVICE_UPLOAD_MOVIE,
     WATCH_INTERVAL,
 )
+from .bindings import BINDINGS_SCHEMA, Bindings
 from .device import TwinklyDevice, TwinklyFxError
+from . import ws
+from .pixelblaze import PatternError, PixelblazeEngine, pixel_maps
+from .store import PatternStore
 from .effects import EFFECTS, MOVIES, LiveState, LiveTree, WarmTwinkle
 
 _LOGGER = logging.getLogger(__name__)
@@ -81,6 +86,23 @@ DIAL_SCHEMA = cv.make_entity_service_schema(
         ),
     }
 )
+
+
+PATTERN_SCHEMA = cv.make_entity_service_schema(
+    {
+        vol.Required("pattern"): cv.string,
+        vol.Optional("bindings", default={}): BINDINGS_SCHEMA,
+        vol.Optional("controls", default={}): dict,
+        vol.Optional(ATTR_DURATION, default=0): vol.All(vol.Coerce(float), vol.Range(min=0, max=86400)),
+        vol.Optional(ATTR_ONLY_IF_ON, default=True): cv.boolean,
+        vol.Optional(ATTR_PALETTE): vol.Any(None, cv.string, list),
+        vol.Optional(ATTR_LINGER, default=DEFAULT_LINGER): vol.All(
+            vol.Coerce(float), vol.Range(min=0, max=3600)
+        ),
+    }
+)
+
+PULSE_SCHEMA = vol.Schema({vol.Required("name"): cv.string})
 
 
 UPLOAD_SCHEMA = cv.make_entity_service_schema(
@@ -196,6 +218,10 @@ class FxRunner:
         self.live: LiveState | None = None
         self._lock = asyncio.Lock()
         self._superseded = False
+        self.bindings: Bindings | None = None
+        self.engine = PixelblazeEngine()
+        self.store: PatternStore | None = None
+        self.pump: asyncio.Task | None = None
 
     def _device(self, host: str) -> TwinklyDevice:
         if host not in self.devices:
@@ -255,6 +281,78 @@ class FxRunner:
         await self._live(
             hosts, only_if_on, palette, linger, lambda st, now: st.update(position, hold, now, linger)
         )
+
+    async def maps_for(self, hosts: list[str]) -> tuple[list[TwinklyDevice], dict]:
+        """Prepared devices and their Pixelblaze pixel maps (0..1 world units)."""
+        devs = [self._device(h) for h in hosts]
+        try:
+            await asyncio.gather(*(d.async_prepare() for d in devs))
+        except TwinklyFxError as err:
+            raise HomeAssistantError(str(err)) from err
+        return devs, pixel_maps(devs, _heights(devs), _angles(devs))
+
+    async def play_pattern(
+        self, hosts: list[str], source: str, bindings: dict, duration: float, only_if_on: bool,
+        palette=None, linger: float = DEFAULT_LINGER, controls: dict | None = None,
+    ) -> None:
+        """Run a Pixelblaze pattern as the base layer of the live tree. It is compiled
+        (and its controls set) before the tree is touched, so a broken pattern
+        never interrupts what the tree is showing."""
+        _, maps = await self.maps_for(hosts)
+        binds = Bindings(self.hass, bindings)
+        try:
+            ctl = await self.engine.load(source, maps)
+            for c in ctl:
+                if controls and c["name"] in controls:
+                    v = controls[c["name"]]
+                    await self.engine.control(c["name"], v if isinstance(v, list) else [v])
+        except PatternError as err:
+            binds.close()
+            raise ServiceValidationError(f"Pattern: {err}") from err
+        old, self.bindings = self.bindings, binds
+        if old:
+            old.close()
+        if self.pump and not self.pump.done():
+            self.pump.cancel()
+        await self._live(
+            hosts, only_if_on, palette, linger,
+            lambda st, now: st.set_pattern(now, duration, linger),
+        )
+        st = self.live
+        if st is not None and not st.ended and st.pattern_active:
+            self.pump = self.hass.async_create_background_task(
+                self._pump(st, binds), f"{DOMAIN}_pattern"
+            )
+
+    async def _pump(self, st: LiveState, binds: Bindings) -> None:
+        """Pull frames from the pattern engine into the live scene, up to 30 fps.
+        If the engine is slower, the tree keeps the last frame (no stalls)."""
+        loop = asyncio.get_running_loop()
+        start = last = loop.time()
+        period = 1 / 30
+        try:
+            while st is self.live and st.pattern_active and not st.ended:
+                now = loop.time()
+                if now >= st.pattern_until:
+                    await asyncio.sleep(0.1)   # fading out on the last frame
+                    continue
+                st.pattern_frame = await self.engine.frame(now - start, (now - last) * 1000, binds.values())
+                last = now
+                await asyncio.sleep(max(0.0, now + period - loop.time()))
+        except PatternError as err:
+            _LOGGER.warning("Pattern stopped: %s", err)
+            st.pattern_error = str(err)
+            st.clear_pattern(loop.time())
+
+    def stop_pattern(self) -> None:
+        if self.pump and not self.pump.done():
+            self.pump.cancel()
+        if self.live and not self.live.ended:
+            self.live.clear_pattern(asyncio.get_running_loop().time())
+
+    def fire_pulse(self, name: str) -> None:
+        if self.bindings:
+            self.bindings.fire(name)
 
     async def _live(self, hosts, only_if_on: bool, palette, linger: float, apply) -> None:
         """Feed an input to the live tree. While a session runs this only updates
@@ -353,6 +451,8 @@ class FxRunner:
             raise HomeAssistantError(str(err)) from err
 
     async def stop(self) -> None:
+        if self.pump and not self.pump.done():
+            self.pump.cancel()
         if self.task and not self.task.done():
             self.task.cancel()
             with suppress(asyncio.CancelledError):
@@ -465,9 +565,43 @@ class FxRunner:
                     await dev.set_brightness(level)
 
 
+PANEL_URL = "twinkly-fx"
+STATIC_URL = "/twinkly_fx_static"
+
+
+async def _setup_panel(hass: HomeAssistant) -> None:
+    from homeassistant.components import panel_custom
+    from homeassistant.components.http import StaticPathConfig
+
+    data = hass.data.setdefault(DOMAIN, {})
+    if not data.get("static"):
+        await hass.http.async_register_static_paths(
+            [StaticPathConfig(STATIC_URL, str(Path(__file__).parent / "frontend"), cache_headers=False)]
+        )
+        ws.async_register(hass)
+        data["static"] = True
+    version = (await hass.async_add_executor_job(
+        (Path(__file__).parent / "manifest.json").read_text
+    )).split('"version"')[1].split('"')[1]
+    await panel_custom.async_register_panel(
+        hass,
+        webcomponent_name="twinkly-fx-panel",
+        frontend_url_path=PANEL_URL,
+        module_url=f"{STATIC_URL}/panel.js?v={version}",
+        sidebar_title="Tree FX",
+        sidebar_icon="mdi:pine-tree",
+        require_admin=True,
+        config={},
+    )
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     runner = FxRunner(hass)
     entry.runtime_data = runner
+    runner.store = PatternStore(hass)
+    await runner.store.async_load()
+    hass.data.setdefault(DOMAIN, {})["runner"] = runner
+    await _setup_panel(hass)
 
     async def handle_play(call: ServiceCall) -> None:
         hosts = _hosts_for(hass, _target_entities(hass, call))
@@ -490,6 +624,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def handle_stop(call: ServiceCall) -> None:
         await runner.stop()
 
+    async def handle_pattern(call: ServiceCall) -> None:
+        hosts = _hosts_for(hass, _target_entities(hass, call))
+        if not hosts:
+            raise ServiceValidationError("No Twinkly lights in the target")
+        ref = call.data["pattern"]
+        saved = runner.store.find(ref) if "\n" not in ref and len(ref) <= 80 else None
+        source = saved["source"] if saved else ref
+        bindings = {**(saved or {}).get("bindings", {}), **call.data["bindings"]}
+        controls = {**(saved or {}).get("controls", {}), **call.data["controls"]}
+        await runner.play_pattern(
+            hosts, source, bindings, call.data[ATTR_DURATION], call.data[ATTR_ONLY_IF_ON],
+            _palette(call.data.get(ATTR_PALETTE)), call.data[ATTR_LINGER], controls,
+        )
+
+    async def handle_stop_pattern(call: ServiceCall) -> None:
+        runner.stop_pattern()
+
+    async def handle_pulse(call: ServiceCall) -> None:
+        runner.fire_pulse(call.data["name"])
+
     async def handle_upload(call: ServiceCall) -> None:
         hosts = _hosts_for(hass, _target_entities(hass, call))
         if not hosts:
@@ -500,6 +654,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.services.async_register(DOMAIN, SERVICE_DIAL, handle_dial, schema=DIAL_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_STOP, handle_stop)
     hass.services.async_register(DOMAIN, SERVICE_UPLOAD_MOVIE, handle_upload, schema=UPLOAD_SCHEMA)
+    hass.services.async_register(DOMAIN, "play_pattern", handle_pattern, schema=PATTERN_SCHEMA)
+    hass.services.async_register(DOMAIN, "stop_pattern", handle_stop_pattern)
+    hass.services.async_register(DOMAIN, "pulse", handle_pulse, schema=PULSE_SCHEMA)
     return True
 
 
@@ -509,4 +666,16 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.services.async_remove(DOMAIN, SERVICE_DIAL)
     hass.services.async_remove(DOMAIN, SERVICE_STOP)
     hass.services.async_remove(DOMAIN, SERVICE_UPLOAD_MOVIE)
+    for name in ("play_pattern", "stop_pattern", "pulse"):
+        hass.services.async_remove(DOMAIN, name)
+    if entry.runtime_data.bindings:
+        entry.runtime_data.bindings.close()
+    await entry.runtime_data.engine.kill()
+    from homeassistant.components import frontend
+
+    frontend.async_remove_panel(hass, PANEL_URL)
+    data = hass.data.get(DOMAIN, {})
+    data.pop("runner", None)
+    if "preview" in data:
+        await data["preview"].stop()
     return True

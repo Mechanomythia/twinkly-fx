@@ -132,6 +132,24 @@ class LiveState:
         self.ended = False
         self.stop_now = False       # all strings were switched off: end at once
         self.dormant_until = 0.0    # strings were off: ignore calls until then
+        # pattern layer (Pixelblaze engine): replaces the base twinkle while it runs.
+        # The runner's pump writes the latest frame here; LiveTree only blends it.
+        self.pattern_active = False
+        self.pattern_frame: dict[str, list[tuple[int, int, int]]] | None = None
+        self.pattern_until = math.inf      # clock time the pattern ends (fades out)
+        self.pattern_error: str | None = None
+
+    def set_pattern(self, now: float, duration: float, linger: float | None = None) -> None:
+        self.pattern_active = True
+        self.pattern_until = now + duration if duration > 0 else math.inf
+        self.pattern_error = None
+        self.touched = now
+        if linger is not None:
+            self.linger = linger
+
+    def clear_pattern(self, now: float) -> None:
+        self.pattern_until = min(self.pattern_until, now)
+        self.touched = now
 
     def update(self, position: float, hold: float, now: float, linger: float | None = None) -> None:
         self.target = position
@@ -181,6 +199,7 @@ class LiveTree(WarmTwinkle):
         super().__init__(heights, 0.0, palette)
         self.state = state
         self.clock = clock
+        self.p_env = 0.0      # pattern layer opacity, fades in and out
         self.phases = {
             k: [
                 (a if a is not None else h) + TWIST * h
@@ -200,6 +219,8 @@ class LiveTree(WarmTwinkle):
         st = self.state
         if st.stop_now:
             return True
+        if st.pattern_active and (self.clock() < st.pattern_until or self.p_env > 0.01):
+            return False
         return (
             self.clock() - st.touched > st.linger
             and self.env < 0.01
@@ -227,6 +248,11 @@ class LiveTree(WarmTwinkle):
         want = 1.0 if self.has_head and self.clock() - st.dial_touched < st.hold else 0.0
         rate = 8.0 if want > self.env else 2.0   # quick in, softer fade out
         self.env += (want - self.env) * min(1.0, rate * dt)
+        p_want = 1.0 if st.pattern_active and st.pattern_frame and self.clock() < st.pattern_until else 0.0
+        self.p_env += (p_want - self.p_env) * min(1.0, 3.0 * dt)
+        if st.pattern_active and self.clock() >= st.pattern_until and self.p_env < 0.01:
+            st.pattern_active, st.pattern_frame, self.p_env = False, None, 0.0
+            st.touched = self.clock()
 
     def _fronts(self) -> list[float]:
         """Height of each live wave front; drops waves that left the top."""
@@ -249,11 +275,17 @@ class LiveTree(WarmTwinkle):
         tail_gain = min(1.0, 0.25 + speed * 1.2)
         spawn = min(0.5, speed * 0.12)
         dim = 1.0 - 0.45 * env                       # let the swoosh pop
+        pat = self.state.pattern_frame if self.p_env > 0.003 else None
+        pa = self.p_env
         out = {}
         for key, phases in self.phases.items():
             sp, px, hs = self.spark[key], [], self.heights[key]
+            pk = pat.get(key) if pat else None
             for i, ph in enumerate(phases):
                 r, g, b = self.base(key, i, t)
+                if pk is not None:
+                    q = pk[i]
+                    r, g, b = r + (q[0] - r) * pa, g + (q[1] - g) * pa, b + (q[2] - b) * pa
                 r, g, b = r * dim, g * dim, b * dim
                 if fronts:
                     h = hs[i]
