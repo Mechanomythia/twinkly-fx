@@ -12,6 +12,7 @@ class Fake:
         self.mode, self.modes, self.frames, self.bad = "movie", [], 0, 0
         self.movie_name, self.bright, self.brights, self.last = "2 Warm twinkle", 100, [], b""
         self.token = base64.b64encode(b"T" + ip.encode()[-7:].rjust(7, b"0")).decode()
+        self.mode_fails = []   # one entry per GET led/mode: True answers HTTP 500
     def app(self):
         a = web.Application()
         info = {"device_name": "Gen1" if self.gen1 else "Gen2", "number_of_led": self.n, "code": 1000}
@@ -22,6 +23,8 @@ class Fake:
         async def verify(r): return web.json_response({"code": 1000}) if auth(r) else web.Response(status=401)
         async def mode(r):
             if not auth(r): return web.Response(status=401)
+            if r.method == "GET" and self.mode_fails and self.mode_fails.pop(0):
+                return web.Response(status=500)
             if r.method == "POST":
                 self.mode = (await r.json())["mode"]; self.modes.append(self.mode)
             return web.json_response({"mode": self.mode, "code": 1000})
@@ -193,6 +196,35 @@ async def main():
     t0 = asyncio.get_running_loop().time()
     await fx.play(hosts, "sparkle_wave", 1.0, True, linger=4.0); await fx.task
     print(f"run13 linger=4: session {asyncio.get_running_loop().time()-t0:.1f}s, modes={fakes[1].modes[-2:]}")
+
+    # 14. one string fails while the session starts: the other still plays,
+    #     and the next click is not swallowed by a half-started session
+    for f in fakes: f.modes.clear(); f.frames = 0
+    fakes[0].mode_fails = [False, True]   # prepare's check passes, get_mode fails
+    await fx.play(hosts, "sparkle_wave", 1.0, True, linger=0.3)
+    started = fx.task is not None and not fx.task.done()
+    await fx.task
+    print(f"run14 one dead: session ran={started} gen1 modes={fakes[0].modes} gen2 frames>0={fakes[1].frames > 0} live after={bool(fx.live and not fx.live.ended)}")
+    # 15. every string fails: the call errors, but no stuck "live" session is left
+    fakes[0].mode_fails = [True]; fakes[1].mode_fails = [True]
+    try:
+        await fx.play(hosts, "sparkle_wave", 1.0, True, linger=0.3); err = None
+    except Exception as e: err = type(e).__name__
+    stuck = bool(fx.live and not fx.live.ended)
+    for f in fakes: f.modes.clear(); f.frames = 0
+    await fx.play(hosts, "sparkle_wave", 1.0, True, linger=0.3)
+    recovered = fx.task is not None and not fx.task.done()
+    await fx.task
+    print(f"run15 all dead: error={err} stuck={stuck} next click streams={recovered} frames={[f.frames > 0 for f in fakes]}")
+    # 16. a stale session (task gone, never marked ended) heals on the next input
+    from twinkly_fx.effects import LiveState
+    fx.live = LiveState(hosts, asyncio.get_running_loop().time(), 0.3)
+    await fx.dial(hosts, 0.2, 0.3, True, linger=0.0)
+    healed = fx.task is not None and not fx.task.done()
+    await fx.task
+    fx.live = LiveState(hosts, asyncio.get_running_loop().time(), 0.3)
+    await fx.stop()
+    print(f"run16 stale: next dial streams={healed} stop clears={fx.live.ended}")
     await sess.close(); await hass.async_stop()
 
 if __name__ == "__main__":
