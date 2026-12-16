@@ -76,6 +76,7 @@ def async_register(hass: HomeAssistant) -> None:
 
 
 def _status(runner) -> dict:
+    runner.reap_stale()
     st = runner.live
     return {
         "live": bool(st and not st.ended),

@@ -10,6 +10,7 @@ class Fake:
     def __init__(self, ip, gen1, n):
         self.ip, self.gen1, self.n = ip, gen1, n
         self.mode, self.modes, self.frames, self.bad = "movie", [], 0, 0
+        self.hang = False   # GET mode never answers (the light timing out)
         self.movie_name, self.bright, self.brights, self.last = "2 Warm twinkle", 100, [], b""
         self.token = base64.b64encode(b"T" + ip.encode()[-7:].rjust(7, b"0")).decode()
     def app(self):
@@ -22,6 +23,7 @@ class Fake:
         async def verify(r): return web.json_response({"code": 1000}) if auth(r) else web.Response(status=401)
         async def mode(r):
             if not auth(r): return web.Response(status=401)
+            if r.method == "GET" and self.hang: await asyncio.sleep(30)
             if r.method == "POST":
                 self.mode = (await r.json())["mode"]; self.modes.append(self.mode)
             return web.json_response({"mode": self.mode, "code": 1000})
@@ -193,6 +195,32 @@ async def main():
     t0 = asyncio.get_running_loop().time()
     await fx.play(hosts, "sparkle_wave", 1.0, True, linger=4.0); await fx.task
     print(f"run13 linger=4: session {asyncio.get_running_loop().time()-t0:.1f}s, modes={fakes[1].modes[-2:]}")
+
+    # 14. one light times out on its mode (2026-12-15): play on the other, live state honest
+    dev.TIMEOUT = aiohttp.ClientTimeout(total=1)
+    for f in fakes: f.modes.clear(); f.frames = 0
+    fakes[0].hang = True
+    await fx.play(hosts, "sparkle_wave", 1.0, True, linger=0.3)
+    live_mid = bool(fx.live and not fx.live.ended)
+    await fx.task
+    print(f"run14 one hangs: live while playing={live_mid} gen1 modes={fakes[0].modes} gen2 frames={fakes[1].frames} modes={fakes[1].modes} live after={not fx.live.ended}")
+    # 15. every light times out: the call fails loudly and nothing stays live
+    fakes[1].hang = True; err = None
+    try:
+        await fx.play(hosts, "sparkle_wave", 1.0, True, linger=0.3)
+    except Exception as e: err = type(e).__name__
+    print(f"run15 all hang: error={err} live={not fx.live.ended} saved={fx.saved_modes}")
+    # 16. lights back: the next click (after the 2 s back-off) plays again
+    for f in fakes: f.hang = False; f.modes.clear()
+    await asyncio.sleep(2.1)
+    await fx.play(hosts, "sparkle_wave", 1.0, True, linger=0.3); await fx.task
+    print(f"run16 recovered: modes={[f.modes for f in fakes]} live after={not fx.live.ended}")
+    # 17. an orphaned live state (no task) is reaped; stop clears a live state too
+    from twinkly_fx.effects import LiveState
+    fx.live = LiveState(hosts, asyncio.get_running_loop().time(), 300); fx.reap_stale()
+    reaped = fx.live.ended
+    fx.live = LiveState(hosts, asyncio.get_running_loop().time(), 300); await fx.stop()
+    print(f"run17 watchdog: reaped={reaped} stop clears={fx.live.ended}")
     await sess.close(); await hass.async_stop()
 
 if __name__ == "__main__":

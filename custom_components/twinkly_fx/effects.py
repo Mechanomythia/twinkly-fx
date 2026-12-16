@@ -130,6 +130,8 @@ class LiveState:
         self.linger = linger
         self.waves: list[float] = []
         self.ended = False
+        self.started = now
+        self.last_frame: float | None = None   # clock time of the last frame streamed
         self.stop_now = False       # all strings were switched off: end at once
         self.dormant_until = 0.0    # strings were off: ignore calls until then
         # pattern layer (Pixelblaze engine): replaces the base twinkle while it runs.
