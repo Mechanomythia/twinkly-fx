@@ -225,6 +225,16 @@ async def main():
     fx.live = LiveState(hosts, asyncio.get_running_loop().time(), 0.3)
     await fx.stop()
     print(f"run16 stale: next dial streams={healed} stop clears={fx.live.ended}")
+    # 17. a start that takes over a running effect, then fails before streaming:
+    #     the strings the old effect left in realtime go back, nothing stays saved
+    await fx.play([fakes[1].ip], "sparkle_wave", 5.0, True, linger=0.5)
+    await asyncio.sleep(0.5)
+    for f in fakes: f.modes.clear()
+    def boom(devs): raise RuntimeError("make_fx failed")
+    try:
+        await fx._start(hosts, True, boom, "test"); err = None
+    except RuntimeError as e: err = str(e)
+    print(f"run17 failed takeover: error={err} gen2 modes={fakes[1].modes} final={fakes[1].mode} gen1 final={fakes[0].mode} saved={fx.saved_modes}")
     await sess.close(); await hass.async_stop()
 
 if __name__ == "__main__":
