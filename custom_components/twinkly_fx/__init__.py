@@ -377,6 +377,11 @@ class FxRunner:
         loop = asyncio.get_running_loop()
         now = loop.time()
         st = self.live
+        if st and not st.ended and not st.starting and not self._streaming(st):
+            # a session that nothing streams (its start failed or its task died)
+            # would swallow every input forever: drop it and start fresh
+            _LOGGER.warning("Live tree was not streaming; restarting it")
+            st.ended = True
         if st and st.hosts == tuple(hosts):
             if not st.ended:
                 apply(st, now)
@@ -386,60 +391,115 @@ class FxRunner:
         st = LiveState(hosts, now, linger)
         apply(st, now)
         self.live = st
-        await self._start(
-            hosts,
-            only_if_on,
-            lambda devs: LiveTree(_heights(devs), _angles(devs), st, loop.time, palette),
-            "live",
-        )
-        if self.task is None or self.task.done() or self.fx is None or getattr(self.fx, "state", None) is not st:
+        st.starting = True                  # inputs during the start still land on st
+        try:
+            await self._start(
+                hosts,
+                only_if_on,
+                lambda devs: LiveTree(_heights(devs), _angles(devs), st, loop.time, palette),
+                "live",
+            )
+        except BaseException:
+            st.ended = True                 # never leave a session that isn't running
+            raise
+        finally:
+            st.starting = False
+        if not self._streaming(st):
             st.ended = True                 # nothing to stream to (all off)
             st.dormant_until = now + 2.0
+
+    def _streaming(self, st: LiveState) -> bool:
+        """True while a running task streams this live session."""
+        return (
+            self.task is not None
+            and not self.task.done()
+            and self.fx is not None
+            and getattr(self.fx, "state", None) is st
+        )
 
     async def _start(self, hosts: list[str], only_if_on: bool, make_fx, name: str) -> None:
         async with self._lock:
             devs = [self._device(h) for h in hosts]
-            try:
-                await asyncio.gather(*(d.async_prepare() for d in devs))
-            except TwinklyFxError as err:
-                raise HomeAssistantError(str(err)) from err
+            # one string that doesn't answer must not stop the others
+            results = await asyncio.gather(
+                *(d.async_prepare() for d in devs), return_exceptions=True
+            )
+            ready: list[TwinklyDevice] = []
+            errors: list[TwinklyFxError] = []
+            for d, res in zip(devs, results):
+                if isinstance(res, TwinklyFxError):
+                    _LOGGER.warning("%s not reachable, skipping it: %s", d.name, res)
+                    errors.append(res)
+                elif isinstance(res, BaseException):
+                    raise res
+                else:
+                    ready.append(d)
+            if not ready:
+                raise HomeAssistantError(str(errors[0]))
+            devs = ready
+            ready_hosts = {d.host for d in devs}
 
             # take over a running effect without restoring in between
+            superseded = False
             if self.task and not self.task.done():
+                superseded = True
                 self._superseded = True
                 self.task.cancel()
                 with suppress(asyncio.CancelledError):
                     await self.task
                 self._superseded = False
                 # strings that were in the old effect but not in this one: restore now
-                for host in [h for h in self.saved_modes if h not in hosts]:
+                for host in [h for h in self.saved_modes if h not in ready_hosts]:
                     await self._restore_one(host)
 
-            active: list[TwinklyDevice] = []
-            for d in devs:
-                if d.host not in self.saved_modes:
-                    mode = await d.get_mode()
-                    if mode == "rt":
-                        mode = "movie"
-                    if only_if_on and mode == "off":
-                        _LOGGER.debug("%s is off, skipping", d.name)
-                        continue
-                    self.saved_modes[d.host] = mode
-                    self.handover[d.host] = "black"
-                    if mode == "movie":
-                        name = await d.current_movie_name()
-                        # Gen1 has a single slot, assumed to hold our uploaded movie
-                        if name is None or MOVIE_NAME.lower() in name.lower():
-                            self.handover[d.host] = "movie"
-                active.append(d)
-            if not active:
-                self.fx = None
-                return
+            added: list[str] = []   # saved by this call; not in realtime yet
+            started = False
+            try:
+                active: list[TwinklyDevice] = []
+                for d in devs:
+                    if d.host not in self.saved_modes:
+                        try:
+                            mode = await d.get_mode()
+                            if mode == "rt":
+                                mode = "movie"
+                            if only_if_on and mode == "off":
+                                _LOGGER.debug("%s is off, skipping", d.name)
+                                continue
+                            handover = "black"
+                            if mode == "movie":
+                                movie = await d.current_movie_name()
+                                # Gen1 has a single slot, assumed to hold our uploaded movie
+                                if movie is None or MOVIE_NAME.lower() in movie.lower():
+                                    handover = "movie"
+                        except TwinklyFxError as err:
+                            _LOGGER.warning("%s did not answer, skipping it: %s", d.name, err)
+                            continue
+                        self.saved_modes[d.host] = mode
+                        self.handover[d.host] = handover
+                        added.append(d.host)
+                    active.append(d)
+                if not active:
+                    self.fx = None
+                    started = True          # nothing to play; nothing left in realtime
+                    return
 
-            self.fx = make_fx(active)
-            self.task = self.hass.async_create_background_task(
-                self._run(active, self.fx, name), f"{DOMAIN}_{name}"
-            )
+                self.fx = make_fx(active)
+                self.task = self.hass.async_create_background_task(
+                    self._run(active, self.fx, name), f"{DOMAIN}_{name}"
+                )
+                started = True
+            finally:
+                if not started:
+                    # failed (or was cancelled) before streaming: forget what this
+                    # call saved, and give back strings the old effect left in rt
+                    for host in added:
+                        self.saved_modes.pop(host, None)
+                        self.handover.pop(host, None)
+                    if superseded and self.saved_modes:
+                        await asyncio.gather(
+                            *(self._restore_one(h) for h in list(self.saved_modes)),
+                            return_exceptions=True,
+                        )
 
     async def upload_movie(self, hosts: list[str], movie: str, palette=None) -> None:
         """Render a looping effect and store it on the strings as their movie."""
@@ -473,6 +533,8 @@ class FxRunner:
             self.task.cancel()
             with suppress(asyncio.CancelledError):
                 await self.task
+        if self.live is not None:
+            self.live.ended = True          # even when no task ran (failed start)
 
     async def _run(self, devs: list[TwinklyDevice], fx, name: str) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
