@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import copy
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -39,20 +40,33 @@ LED_SCENE = "twinkly_fx_leds_before_show"
 SHOWS_DIR = Path(__file__).parent / "shows"
 
 
+def show_hash(show: dict) -> str:
+    """Content hash of a show, ignoring bookkeeping keys (for bundled-show upgrades)."""
+    body = {k: v for k, v in show.items() if k not in ("updated", "rev", "supersedes")}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
+
+
 class ShowStore:
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
         self._store = Store(hass, 1, STORAGE_KEY)
         self.shows: dict[str, dict] = {}
+        self.listeners: list = []   # called after a save or delete
 
     async def async_load(self) -> None:
         data = await self._store.async_load()
         self.shows = (data or {}).get("shows", {})
-        # bundled shows: added once (by id), never overwritten after the user edits them
+        # bundled shows: added once (by id). A newer bundled "rev" replaces the stored copy
+        # only while that copy is untouched: never saved from the editor, or byte-for-byte
+        # one of the bundled versions listed in "supersedes" (content hashes).
         bundled = await self.hass.async_add_executor_job(self._bundled)
         added = False
         for show in bundled:
-            if show["id"] not in self.shows:
+            old = self.shows.get(show["id"])
+            if old is None or (
+                show.get("rev", 1) > old.get("rev", 1)
+                and ("updated" not in old or show_hash(old) in show.get("supersedes", []))
+            ):
                 self.shows[show["id"]] = show
                 added = True
         if added or data is None:
@@ -81,11 +95,17 @@ class ShowStore:
         show["updated"] = time.time()
         self.shows[show["id"]] = show
         await self._save()
+        self._changed()
         return show
 
     async def delete(self, sid: str) -> None:
         self.shows.pop(sid, None)
         await self._save()
+        self._changed()
+
+    def _changed(self) -> None:
+        for cb in list(self.listeners):
+            cb()
 
 
 class ShowManager:

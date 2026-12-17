@@ -176,6 +176,25 @@ play_show:
       selector:
         text:
 
+play_selected_show:
+  target:
+    entity:
+      integration: twinkly
+      domain: light
+  fields:
+    media:
+      default: true
+      selector:
+        boolean:
+    wait:
+      default: false
+      selector:
+        boolean:
+    palette:
+      example: "red, green, gold"
+      selector:
+        text:
+
 stop_show:
   fields:
     stop_media:
