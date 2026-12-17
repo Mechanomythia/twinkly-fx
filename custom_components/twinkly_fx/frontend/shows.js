@@ -1,5 +1,5 @@
 // Tree FX · Shows: a timeline editor for music-synced light shows.
-// Two lanes (tree, Hue) of cues on top of the song's waveform, beat grid and markers.
+// Three lanes (tree, Hue, LEDs) of cues on top of the song's waveform, beat grid and markers.
 // Preview plays the song in the browser and draws the lights here; "Play on lights"
 // runs the real show (speaker + tree + Hue) from the cursor. Edits apply live.
 
@@ -38,8 +38,9 @@ button.on { background:#c62828; color:#fff; }
 .err { color:#ff8a80; }
 `;
 
-const LANES = ["tree", "hue"];
-const LANE_COL = { tree: "#2e7d32", hue: "#6a1b9a" };
+const LANES = ["tree", "hue", "leds"];
+const LANE_COL = { tree: "#2e7d32", hue: "#6a1b9a", leds: "#00838f" };
+const LANE_NAME = { tree: "TREE", hue: "HUE", leds: "LEDS" };
 const ROW = 22;
 
 class TwinklyFxShows extends HTMLElement {
@@ -307,7 +308,7 @@ class TwinklyFxShows extends HTMLElement {
     this.rects = [];
     this.laneY = {};
     for (const lane of LANES) {
-      g.fillStyle = "#9aa4b5"; g.fillText(lane === "tree" ? "TREE" : "HUE", 4, y + 8);
+      g.fillStyle = "#9aa4b5"; g.fillText(LANE_NAME[lane] || lane.toUpperCase(), 4, y + 8);
       y += 16;
       this.laneY[lane] = [y, y + rows[lane] * ROW];
       g.fillStyle = "rgba(255,255,255,.03)"; g.fillRect(0, y, W, rows[lane] * ROW);
@@ -458,6 +459,13 @@ class TwinklyFxShows extends HTMLElement {
         <div class="f"><label>Song</label><input id="song" value="${esc((this.show?.media || {}).content_id || "")}"></div>
         <div class="f"><label>Volume</label><input id="vol" type="number" step="0.05" min="0" max="1" value="${(this.show?.media || {}).volume ?? ""}"></div>
         <div class="f"><label>Hue area</label><input id="area" value="${esc((this.show?.hue || {}).area || "")}"></div>
+        <div class="f"><label>Hue: leave dark</label><input id="skip" placeholder="channel names or ids, comma separated" value="${esc(((this.show?.hue || {}).skip || []).join(", "))}"></div>
+        <div class="f"><label>LED lights</label><input id="leds" placeholder="light.a, light.b, …" value="${esc(((this.show?.leds || {}).entities || []).join(", "))}"></div>
+        <div class="f"><label>LEDs: switch off</label><input id="ledoff" placeholder="lights to switch off during the show" value="${esc(((this.show?.leds || {}).off || []).join(", "))}"></div>
+        <h3>Order of the lights in the room</h3>
+        <div class="hint">One line per place, in physical order. Refs: <code>tree</code>, <code>hue:&lt;channel name or id&gt;</code>,
+        <code>leds:&lt;n or entity&gt;</code>; several refs on one line (comma separated) share a place. Used by <b>walk</b> and <b>step</b>.</div>
+        <textarea id="order" rows="7" style="width:100%;box-sizing:border-box;font:12px ui-monospace,monospace;background:var(--card-background-color);color:var(--primary-text-color);border:1px solid var(--divider-color)">${esc((this.show?.order || []).map((s) => (Array.isArray(s) ? s : [s]).join(", ")).join("\n"))}</textarea>
         <h3>How to</h3>
         <div class="hint">Click a cue to edit it · drag to move, drag its ends to trim (snaps to markers and beats, untick Snap for free) ·
         double-click an empty lane to add a cue · Del removes · Ctrl+D duplicates after itself · Space previews from the cursor ·
@@ -469,6 +477,11 @@ class TwinklyFxShows extends HTMLElement {
       bind("#mp", (v) => (this.show.media = { ...(this.show.media || {}), entity_id: v }));
       bind("#song", (v) => (this.show.media = { ...(this.show.media || {}), content_id: v }));
       bind("#vol", (v) => (this.show.media = { ...(this.show.media || {}), volume: v === "" ? null : parseFloat(v) }));
+      const list = (v) => v.split(",").map((x) => x.trim()).filter(Boolean);
+      bind("#skip", (v) => (this.show.hue = { ...(this.show.hue || {}), skip: list(v) }));
+      bind("#leds", (v) => (this.show.leds = { ...(this.show.leds || {}), entities: list(v) }));
+      bind("#ledoff", (v) => (this.show.leds = { ...(this.show.leds || {}), off: list(v) }));
+      bind("#order", (v) => (this.show.order = v.split("\n").map(list).filter((l) => l.length)));
       bind("#area", async (v) => { this.show.hue = { ...(this.show.hue || {}), area: v };
         this.points = await this.hass.callWS({ type: "twinkly_fx/show_points", area: v }).catch(() => this.points); });
       return;
@@ -476,7 +489,7 @@ class TwinklyFxShows extends HTMLElement {
     const fx = this.info.effects, defs = { ...(fx[c.effect] || {}), ...this.info.common };
     c.params = c.params || {};
     const tracks = this._tracks();
-    let h = `<h3>${c.lane === "tree" ? "Tree" : "Hue"} cue</h3>
+    let h = `<h3>${LANE_NAME[c.lane] || c.lane} cue</h3>
       <div class="f"><label>Label</label><input id="lb" value="${esc(c.label || "")}"></div>
       <div class="f"><label>Effect</label><select id="ef">${Object.keys(fx).map((k) => `<option ${k === c.effect ? "selected" : ""}>${k}</option>`).join("")}</select></div>
       <div class="f"><label>Lane</label><select id="ln">${LANES.map((l) => `<option ${l === c.lane ? "selected" : ""}>${l}</option>`).join("")}</select></div>
@@ -491,6 +504,8 @@ class TwinklyFxShows extends HTMLElement {
           <button id="cadd" title="Add colour">+</button><button id="cdel" title="Remove last">−</button></div></div>`;
       } else if (k === "on") {
         h += `<div class="f"><label>on (track)</label><select data-k="on"><option value="">—</option>${tracks.map((t) => `<option ${t === v ? "selected" : ""}>${t}</option>`).join("")}</select></div>`;
+      } else if (k === "along") {
+        h += `<div class="f"><label>along</label><select data-k="along">${["lane", "all"].map((b) => `<option ${b === v ? "selected" : ""}>${b}</option>`).join("")}</select></div>`;
       } else if (k === "react") {
         h += `<div class="f"><label>react to</label><select data-k="react">${["", "all", "low", "mid", "high"].map((b) => `<option value="${b}" ${b === v ? "selected" : ""}>${b || "—"}</option>`).join("")}</select></div>`;
       } else if (typeof dv === "boolean") {
@@ -561,7 +576,7 @@ class TwinklyFxShows extends HTMLElement {
     draw(this.$("room"), (g, W, H) => {
       const hue = this.points.hue || [], cols = this.frame.hue || [];
       g.fillStyle = "#8a93a3"; g.font = "11px sans-serif";
-      if (!hue.length) { g.fillText("No Hue area (pair the bridge and set the area in the show settings)", 10, 20); return; }
+      if (!hue.length) g.fillText("No Hue area (pair the bridge and set the area in the show settings)", 10, 20);
       hue.forEach((ch, i) => {
         const x = W / 2 + ch.x * W * 0.42, y = H / 2 - ch.y * H * 0.42, r = 16 + (ch.z + 1) * 8;
         const c = "#" + (cols[i] || "000000");
@@ -570,6 +585,17 @@ class TwinklyFxShows extends HTMLElement {
         g.fillStyle = grd; g.beginPath(); g.arc(x, y, r * 2.2, 0, 7); g.fill();
         g.fillStyle = "#8a93a3"; g.fillText(ch.name || `#${ch.id}`, x - 20, y + r * 2.2 + 10);
       });
+      const leds = (this.show.leds || {}).entities || [], lc = this.frame.leds || [];
+      if (leds.length) {
+        g.fillStyle = "#8a93a3"; g.fillText("LEDs", 10, H - 14);
+        leds.forEach((e, i) => {
+          const x = 50 + i * 26, y = H - 18, c = "#" + (lc[i] || "000000");
+          const grd = g.createRadialGradient(x, y, 0, x, y, 14);
+          grd.addColorStop(0, c); grd.addColorStop(1, "rgba(0,0,0,0)");
+          g.fillStyle = grd; g.beginPath(); g.arc(x, y, 14, 0, 7); g.fill();
+          g.strokeStyle = "#333a46"; g.beginPath(); g.arc(x, y, 5, 0, 7); g.stroke();
+        });
+      }
     });
   }
 }
@@ -584,6 +610,11 @@ const HELP = {
   chase: "Lights split into <b>groups</b> slices around the centre; each marker lights the next slice.",
   strobe: "Hard on/off at <b>rate</b> Hz. Use sparingly.",
   twinkle: "Calm breathing twinkle per light.",
+  step: "Every marker of the <b>on</b> track lights the next light. <b>along</b>=lane: this lane's lights (grouped by their place in the room order, else one by one); =all: the room order across all lanes, so the k-th note lights the k-th place wherever it is. <b>hold</b> keeps them on, otherwise each fades over <b>fade</b> s. <b>reverse</b> goes backwards.",
+  walk: "A pulse walks through the room order (the show settings) on every marker, <b>travel</b> s from the first place to the last. Put the same cue on every lane to walk across all of them. width is in places.",
+  fill: "Fills from the bottom (or the top with <b>down</b>) in hard steps, one per marker, until full. steps 0 = one step per marker in the cue. <b>sparkle</b> makes the lit part glitter.",
+  swoosh: "Comets swirl around the trunk while they climb, one swoosh per marker. arms = comets side by side, turns = times around bottom to top, tail = length.",
+  cluster: "Every marker lights a small cluster around a random spot, fading over <b>fade</b> s. radius in tree heights.",
 };
 
 function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }

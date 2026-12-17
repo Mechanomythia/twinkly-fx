@@ -149,8 +149,8 @@ Effects live in `custom_components/twinkly_fx/effects.py`. Each gets per-string 
 
 ## Shows (music-synced light shows)
 
-Tree FX → **🎵 Shows** is a timeline editor: two lanes of cues (the tree, and a Hue entertainment
-area) on top of the song's waveform, beat grid and markers. Drag cues to move them, drag their
+Tree FX → **🎵 Shows** is a timeline editor: three lanes of cues (the tree, a Hue entertainment
+area, and any other Home Assistant lights as **LEDs**) on top of the song's waveform, beat grid and markers. Drag cues to move them, drag their
 ends to trim (snaps to markers), double-click a lane to add one. **Preview** plays the song in the
 browser and draws the lights in the panel; **Play on lights** runs the real thing from the cursor.
 Edits apply live while a show plays.
@@ -168,8 +168,22 @@ data:
 Every effect works on both lanes: each light is a point with a height and an angle around the
 centre (the trunk for the tree, the middle of the room for Hue, from the positions you gave the
 lights in the entertainment area). Effects: solid, sparkle, rise, flash, spiral, wave, chase,
-strobe, twinkle. Effects that follow the music fire on marker tracks (`beat`, `bar`, or your own)
-and can react to the song's loudness (`react`: low / mid / high / all).
+strobe, twinkle, step, walk, fill, swoosh, cluster. Effects that follow the music fire on marker
+tracks (`beat`, `bar`, or your own) and can react to the song's loudness (`react`: low / mid / high / all).
+
+**Room order:** in the show settings, list where the lights are, one place per line in physical
+order (`tree`, `hue:<channel name or id>`, `leds:<n>`). **walk** sends a pulse through that order
+on every marker (put it on the tree and Hue lanes to walk across both); **step** lights the next
+place per note (`along: all`, `reverse` to go back) or the next light of its own lane. Hue channels
+listed under *leave dark* stay off for the whole show.
+
+**LEDs lane:** any Home Assistant lights (e.g. an ESPHome reader's LEDs), driven with ordinary
+light calls at 25 fps, sent only when a light changes. Before the show their state is saved in a
+scene and restored afterwards; lights under *switch off* (an idle effect on the same strip) are
+off during the show. Fine for a handful of LEDs, not for a strip of hundreds.
+
+**New song:** `tools/analyze_song.py song.mp3` (needs librosa) gives loudness envelopes and every
+eighth note with its onset strength, to build marker tracks from.
 
 **Hue:** streaming needs its own key from the bridge. Run `twinkly_fx.hue_pair` and press the
 bridge's link button within 90 s. Make an entertainment area in the Hue app with the lights you
