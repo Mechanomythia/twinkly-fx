@@ -158,6 +158,24 @@
           "description": "Leave empty to use the bridge from the Hue integration."
         }
       }
+    },
+    "play_selected_show": {
+      "name": "Play selected show",
+      "description": "Plays the show picked on the 'Twinkly FX show' select. In Cycle mode it plays the next show of the cycle (Carol of the Bells first) and moves the cycle on; the cycle starts over when the last cycle play is more than an hour ago.",
+      "fields": {
+        "media": {
+          "name": "Music",
+          "description": "Play the show's music too."
+        },
+        "wait": {
+          "name": "Wait",
+          "description": "Return only when the show has ended."
+        },
+        "palette": {
+          "name": "Palette",
+          "description": "Colours for effects that use the palette."
+        }
+      }
     }
   }
 }

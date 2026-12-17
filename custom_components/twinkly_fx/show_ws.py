@@ -36,7 +36,7 @@ def async_register(hass: HomeAssistant) -> None:
 
 
 def _summary(s: dict) -> dict:
-    return {"id": s["id"], "name": s.get("name", s["id"]), "duration": s.get("duration", 0)}
+    return {"id": s["id"], "name": s.get("name", s["id"]), "duration": s.get("duration", 0), "rev": s.get("rev", 1)}
 
 
 @websocket_api.websocket_command({vol.Required("type"): "twinkly_fx/show_list"})

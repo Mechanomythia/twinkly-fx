@@ -55,6 +55,7 @@ from . import ws
 from .pixelblaze import PatternError, PixelblazeEngine, pixel_maps
 from .store import PatternStore
 from .show_manager import ShowManager
+from .picker import ShowPicker
 from . import show_ws
 from .effects import EFFECTS, MOVIES, LiveState, LiveTree, WarmTwinkle
 
@@ -110,6 +111,13 @@ PLAY_SHOW_SCHEMA = cv.make_entity_service_schema(
     {
         vol.Required("show"): cv.string,
         vol.Optional("start", default=0.0): vol.All(vol.Coerce(float), vol.Range(min=0, max=3600)),
+        vol.Optional("media", default=True): cv.boolean,
+        vol.Optional("wait", default=False): cv.boolean,
+        vol.Optional(ATTR_PALETTE): vol.Any(None, cv.string, list),
+    }
+)
+PLAY_SELECTED_SCHEMA = cv.make_entity_service_schema(
+    {
         vol.Optional("media", default=True): cv.boolean,
         vol.Optional("wait", default=False): cv.boolean,
         vol.Optional(ATTR_PALETTE): vol.Any(None, cv.string, list),
@@ -643,6 +651,7 @@ class FxRunner:
                     await dev.set_brightness(level)
 
 
+PLATFORMS = ["select", "sensor"]
 PANEL_URL = "twinkly-fx"
 STATIC_URL = "/twinkly_fx_static"
 
@@ -683,7 +692,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     shows = ShowManager(hass, runner)
     await shows.async_load()
     hass.data[DOMAIN]["shows"] = shows
+    picker = ShowPicker(hass, shows.store)
+    await picker.async_load()
+    hass.data[DOMAIN]["picker"] = picker
     await _setup_panel(hass)
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     async def handle_play(call: ServiceCall) -> None:
         hosts = _hosts_for(hass, _target_entities(hass, call))
@@ -748,6 +761,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _palette(call.data.get(ATTR_PALETTE)), call.data["wait"],
         )
 
+    async def handle_play_selected(call: ServiceCall) -> None:
+        sid = picker.take()
+        if sid is None:
+            raise ServiceValidationError("There are no shows to play")
+        ents = _target_entities(hass, call)
+        hosts = _hosts_for(hass, ents or set(ws.twinkly_lights(hass)))
+        await shows.play(
+            sid, hosts, 0.0, call.data["media"], _palette(call.data.get(ATTR_PALETTE)), call.data["wait"],
+        )
+
     async def handle_stop_show(call: ServiceCall) -> None:
         await shows.stop(call.data["stop_media"])
 
@@ -763,12 +786,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
 
     hass.services.async_register(DOMAIN, "play_show", handle_play_show, schema=PLAY_SHOW_SCHEMA)
+    hass.services.async_register(DOMAIN, "play_selected_show", handle_play_selected, schema=PLAY_SELECTED_SCHEMA)
     hass.services.async_register(DOMAIN, "stop_show", handle_stop_show, schema=STOP_SHOW_SCHEMA)
     hass.services.async_register(DOMAIN, "hue_pair", handle_hue_pair, schema=HUE_PAIR_SCHEMA)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    picker = hass.data.get(DOMAIN, {}).pop("picker", None)
+    if picker:
+        picker.unload()
     shows = hass.data.get(DOMAIN, {}).pop("shows", None)
     if shows:
         await shows.stop()
@@ -777,7 +805,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.services.async_remove(DOMAIN, SERVICE_DIAL)
     hass.services.async_remove(DOMAIN, SERVICE_STOP)
     hass.services.async_remove(DOMAIN, SERVICE_UPLOAD_MOVIE)
-    for name in ("play_pattern", "stop_pattern", "pulse", "play_show", "stop_show", "hue_pair"):
+    for name in ("play_pattern", "stop_pattern", "pulse", "play_show", "play_selected_show", "stop_show", "hue_pair"):
         hass.services.async_remove(DOMAIN, name)
     if entry.runtime_data.bindings:
         entry.runtime_data.bindings.close()

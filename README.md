@@ -165,6 +165,15 @@ data:
 
 `twinkly_fx.stop_show` stops it (and the music). The show also ends when the music stops.
 
+**Which show a button plays:** `select.twinkly_fx_show` is either **Cycle** or one show.
+`twinkly_fx.play_selected_show` (same fields as `play_show`, minus `show`) plays the picked show;
+in Cycle it plays the next one (Carol of the Bells first, then the rest by name) and moves on.
+If the last cycle play is more than an hour ago, the cycle starts over. `sensor.twinkly_fx_next_show`
+says what a press plays now (handy on a display). New and deleted shows update the options.
+
+Bundled shows are copied into Home Assistant once. A newer bundled `rev` replaces that copy only
+while it is untouched (its content hash is listed in `supersedes`); a show you edited stays yours.
+
 Every effect works on both lanes: each light is a point with a height and an angle around the
 centre (the trunk for the tree, the middle of the room for Hue, from the positions you gave the
 lights in the entertainment area). Effects: solid, sparkle, rise, flash, spiral, wave, chase,
