@@ -8,8 +8,14 @@ A show is JSON (kept in .storage/twinkly_fx.shows, edited in the Tree FX panel):
   grid      {start, bar, beats}: the beat grid, for effects that follow the beat
   tracks    {name: [times]}: markers (hits, bass, ...) effects can fire on
   env       {low, mid, high, all}: loudness envelopes at ENV_RATE Hz, 0..1
-  hue       {area}: the Hue entertainment area to stream to
-  cues      [{id, lane: tree|hue, start, end, effect, params}]
+  hue       {area, skip}: the Hue entertainment area to stream to; `skip` (channel ids or
+            names) stay dark
+  leds      {entities, off, fps}: Home Assistant lights driven as their own lane (e.g. the
+            NFC reader's LEDs); `off` are lights switched off during the show
+  order     [[ref, ...], ...]: where the lights are in the room, one slot per place, in
+            physical order. A ref is "tree", "hue:<channel id or name>" or
+            "leds:<index or entity_id>". Effects like step and walk use it.
+  cues      [{id, lane: tree|hue|leds, start, end, effect, params}]
 
 Both lanes use the same effect library: every light is a point (x, y, z) in
 0..1 with y up, the tree's LEDs from its 3D map and the Hue lights from their
@@ -72,12 +78,29 @@ def smooth(x: float) -> float:
 
 
 class Point:
-    __slots__ = ("x", "y", "z", "a", "r")
+    __slots__ = ("x", "y", "z", "a", "r", "o")
 
     def __init__(self, x: float, y: float, z: float) -> None:
         self.x, self.y, self.z = x, y, z
         self.a = (math.atan2(z - 0.5, x - 0.5) / TAU) % 1.0   # angle around the centre, turns
         self.r = math.hypot(x - 0.5, z - 0.5) * 2              # distance from the centre axis
+        self.o: int | None = None                              # slot in the show's `order`
+
+
+def _norm(s) -> str:
+    return str(s).strip().lower()
+
+
+def apply_order(show: dict, points: list[Point], refs: list[list[str]]) -> list[Point]:
+    """Give each point its slot in show["order"]. refs[i] are the names point i
+    answers to (e.g. ["hue:3", "hue:signe couch"])."""
+    slot_of: dict[str, int] = {}
+    for i, slot in enumerate(show.get("order") or []):
+        for ref in ([slot] if isinstance(slot, str) else slot):
+            slot_of.setdefault(_norm(ref), i)
+    for pt, names in zip(points, refs):
+        pt.o = next((slot_of[_norm(n)] for n in names if _norm(n) in slot_of), None)
+    return points
 
 
 # ---------------------------------------------------------------- timing context
@@ -96,6 +119,7 @@ class Timeline:
         self.tracks.setdefault("beat", [self.g_start + i * beat for i in range(n)])
         self.tracks.setdefault("bar", [self.g_start + i * self.bar for i in range(n // max(1, self.beats) + 1)])
         self.env = {k: list(v) for k, v in (show.get("env") or {}).items()}
+        self.nslots = len(show.get("order") or [])
 
     def level(self, band: str, t: float) -> float:
         v = self.env.get(band) or self.env.get("all")
@@ -317,6 +341,200 @@ class Twinkle(Effect):
         return out
 
 
+def _cycle(cols: list[Color], i: int) -> Color:
+    return cols[i % len(cols)]
+
+
+class Step(Effect):
+    """Every marker lights the next light (or place) in order. along=lane: the lights
+    of this lane, grouped by their place in the show's order (or one by one);
+    along=all: the show's order across all lanes, so the k-th marker lights the k-th
+    place wherever it is. hold: lights stay on; otherwise each fades over `fade` s."""
+
+    def __init__(self, *a) -> None:
+        super().__init__(*a)
+        self.along_all = str(self.p.get("along", "lane")) == "all"
+        if self.along_all:
+            keys = list(range(self.tl.nslots))
+            self.key = [pt.o for pt in self.points]
+        else:
+            if any(pt.o is not None for pt in self.points):   # lights not in the order sit out
+                self.key = [pt.o for pt in self.points]
+            else:
+                self.key = list(range(self.n))
+            keys = sorted({k for k in self.key if k is not None})
+        if self.p.get("reverse"):
+            keys.reverse()
+        self.seq = keys or [None]
+
+    def render(self, t, lt):
+        cols = colors(self.p)
+        track = self.p.get("on") or "beat"
+        hold = bool(self.p.get("hold", False))
+        fade = max(0.02, float(self.p.get("fade", 0.5)))
+        ms = self.tl.markers(track, self.start - 0.02, t)
+        if not hold:
+            ms_i = [(i, m) for i, m in enumerate(ms) if t - m < fade]
+        else:
+            ms_i = list(enumerate(ms))
+        lvl: dict = {}
+        for i, m in ms_i:
+            k = 1.0 if hold else 1.0 - (t - m) / fade
+            key = self.seq[i % len(self.seq)]
+            if k > lvl.get(key, (0.0, None))[0]:
+                lvl[key] = (k, _cycle(cols, i))
+        out = []
+        for key in self.key:
+            k, c = lvl.get(key, (0.0, None)) if key is not None else (0.0, None)
+            out.append((c[0] * k, c[1] * k, c[2] * k) if c else (0.0, 0.0, 0.0))
+        return out
+
+
+class Walk(Effect):
+    """A pulse walks through the show's order (tree, then the lamps, in the room's
+    physical order) on every marker, taking `travel` s from the first place to the
+    last. width in places; reverse walks back. Lights not in the order stay dark."""
+
+    def render(self, t, lt):
+        cols = colors(self.p)
+        n = max(1, self.tl.nslots)
+        track = self.p.get("on") or "bar"
+        travel = max(0.05, float(self.p.get("travel", 1.0)))
+        width = max(0.1, float(self.p.get("width", 0.7)))
+        rev = bool(self.p.get("reverse", False))
+        span = (n - 1) + 4 * width
+        pulses = [(i, m) for i, m in enumerate(self.tl.markers(track, self.start - 0.02, t)) if t - m < travel * 1.6]
+        out = []
+        for pt in self.points:
+            if pt.o is None:
+                out.append((0.0, 0.0, 0.0))
+                continue
+            o = (n - 1 - pt.o) if rev else pt.o
+            r = g = b = 0.0
+            for i, m in pulses:
+                head = (t - m) / travel * span - 2 * width
+                k = math.exp(-(((o - head) / width) ** 2))
+                c = _cycle(cols, i)
+                r, g, b = r + c[0] * k, g + c[1] * k, b + c[2] * k
+            out.append((min(255.0, r), min(255.0, g), min(255.0, b)))
+        return out
+
+
+class Fill(Effect):
+    """Fills the lights in hard steps, one step per marker (no smooth fade), from the
+    bottom (or the top with `down`) until full. steps 0 = as many as there are markers
+    in the cue. sparkle 0..1 makes the lit part glitter."""
+
+    def __init__(self, *a) -> None:
+        super().__init__(*a)
+        self.ph = [(self.rng.uniform(0, TAU), self.rng.uniform(5.0, 14.0)) for _ in range(self.n)]
+
+    def render(self, t, lt):
+        cols = colors(self.p, default=("#ffd890", "#ffffff"))
+        track = self.p.get("on") or "beat"
+        steps = int(self.p.get("steps", 0) or 0)
+        if steps <= 0:
+            steps = max(1, len(self.tl.markers(track, self.start - 0.02, self.end)))
+        k = len(self.tl.markers(track, self.start - 0.02, t))
+        lvl = min(1.0, k / steps)
+        down = bool(self.p.get("down", False))
+        sp = min(1.0, max(0.0, float(self.p.get("sparkle", 0.6))))
+        base = 1.0 - 0.6 * sp
+        out = []
+        for pt, (ph, w) in zip(self.points, self.ph):
+            h = 1.0 - pt.y if down else pt.y
+            if lvl <= 0 or h > lvl + 1e-6:
+                out.append((0.0, 0.0, 0.0))
+                continue
+            c = ramp(cols, pt.y)
+            g = max(0.0, math.sin(ph + t * w)) ** 6 if sp else 0.0
+            v = base + (1 - base) * g
+            c = mix(c, (255.0, 255.0, 255.0), g * sp * 0.6)
+            out.append((c[0] * v, c[1] * v, c[2] * v))
+        return out
+
+
+class Swoosh(Effect):
+    """Comets that swirl around the centre while they climb (or fall with `down`), one
+    swoosh per marker. arms comets side by side, `turns` around the trunk bottom to
+    top, `travel` s to climb, tail length in heights; colours run head to tail."""
+
+    def render(self, t, lt):
+        cols = colors(self.p, default=("#ffffff", "#9fc8ff", "#4060ff"))
+        track = self.p.get("on") or "bar"
+        travel = max(0.1, float(self.p.get("travel", 1.4)))
+        turns = float(self.p.get("turns", 1.5))
+        width = max(0.01, float(self.p.get("width", 0.07)))
+        tail = max(0.02, float(self.p.get("tail", 0.35)))
+        arms = max(1, int(self.p.get("arms", 2)))
+        down = bool(self.p.get("down", False))
+        pulses = [(i, m) for i, m in enumerate(self.tl.markers(track, self.start - 0.02, t))
+                  if t - m < travel * (1 + tail) + 0.05]
+        out = []
+        for pt in self.points:
+            y = 1.0 - pt.y if down else pt.y
+            r = g = b = 0.0
+            for i, m in pulses:
+                head = (t - m) / travel
+                d = head - y
+                if d < 0 or d > tail:
+                    continue
+                a0 = (i * 0.37) % 1.0
+                ca = (a0 + turns * y) * arms
+                da = abs(((pt.a * arms - ca) + 0.5) % 1.0 - 0.5) / arms
+                k = (1 - d / tail) * math.exp(-((da / width) ** 2))
+                if k < 0.01:
+                    continue
+                c = ramp(cols, d / tail)
+                r, g, b = r + c[0] * k, g + c[1] * k, b + c[2] * k
+            out.append((min(255.0, r), min(255.0, g), min(255.0, b)))
+        return out
+
+
+class Cluster(Effect):
+    """Every marker lights a small cluster of lights around a random spot (radius in
+    the 0..1 space) that fades over `fade` s."""
+
+    def __init__(self, *a) -> None:
+        super().__init__(*a)
+        self.cache: dict[int, list[tuple[int, float]]] = {}
+
+    def _members(self, i: int) -> list[tuple[int, float]]:
+        """Same spot on every string of the tree: the centre comes from the cue and the
+        marker number, not from this string's lights."""
+        if i not in self.cache:
+            rng = random.Random(int(self.start * 1000) * 7919 + i)
+            yc, ac, depth = rng.uniform(0.08, 0.92), rng.random(), rng.uniform(0.7, 1.0)
+            near = sorted(pt.r for pt in self.points if abs(pt.y - yc) < 0.08) or [0.5]
+            rc = near[int(len(near) * 0.75)] * depth / 2
+            cx, cz = 0.5 + rc * math.cos(ac * TAU), 0.5 + rc * math.sin(ac * TAU)
+            rad = max(0.01, float(self.p.get("radius", 0.12)))
+            mem = []
+            for j, pt in enumerate(self.points):
+                d = math.dist((pt.x, pt.y, pt.z), (cx, yc, cz))
+                if d < rad:
+                    mem.append((j, 1 - (d / rad) ** 2))
+            self.cache[i] = mem
+        return self.cache[i]
+
+    def render(self, t, lt):
+        cols = colors(self.p, default=("#ffffff", "#ffd890"))
+        track = self.p.get("on") or "beat"
+        fade = max(0.02, float(self.p.get("fade", 0.6)))
+        acc = [[0.0, 0.0, 0.0] for _ in range(self.n)]
+        for i, m in enumerate(self.tl.markers(track, self.start - 0.02, t)):
+            if t - m >= fade:
+                continue
+            k = 1 - (t - m) / fade
+            c = _cycle(cols, i)
+            for j, w in self._members(i):
+                a = acc[j]
+                a[0] += c[0] * k * w
+                a[1] += c[1] * k * w
+                a[2] += c[2] * k * w
+        return [(min(255.0, a[0]), min(255.0, a[1]), min(255.0, a[2])) for a in acc]
+
+
 EFFECTS: dict[str, type[Effect]] = {
     "solid": Solid,
     "sparkle": Sparkle,
@@ -327,6 +545,11 @@ EFFECTS: dict[str, type[Effect]] = {
     "chase": Chase,
     "strobe": Strobe,
     "twinkle": Twinkle,
+    "step": Step,
+    "walk": Walk,
+    "fill": Fill,
+    "swoosh": Swoosh,
+    "cluster": Cluster,
 }
 
 # what the editor shows for each effect: param -> default
@@ -340,6 +563,12 @@ EFFECT_PARAMS = {
     "chase": {"colors": ["#c81e1e", "#1e8c3c"], "on": "beat", "groups": 4, "decay": 0.35},
     "strobe": {"colors": ["#ffffff"], "rate": 8, "duty": 0.3},
     "twinkle": {"colors": ["#ff9628"], "depth": 0.5},
+    "step": {"colors": ["#ffffff"], "on": "beat", "along": "lane", "reverse": False, "hold": False, "fade": 0.5},
+    "walk": {"colors": ["#ffffff"], "on": "bar", "travel": 1.0, "width": 0.7, "reverse": False},
+    "fill": {"colors": ["#ffd890", "#ffffff"], "on": "beat", "steps": 0, "down": False, "sparkle": 0.6},
+    "swoosh": {"colors": ["#ffffff", "#9fc8ff", "#4060ff"], "on": "bar", "travel": 1.4, "turns": 1.5,
+               "width": 0.07, "tail": 0.35, "arms": 2, "down": False},
+    "cluster": {"colors": ["#ffffff", "#ffd890"], "on": "beat", "radius": 0.12, "fade": 0.6},
 }
 COMMON_PARAMS = {"brightness": 1.0, "fade_in": 0.0, "fade_out": 0.0, "react": "", "react_amount": 0.6}
 
@@ -401,9 +630,32 @@ def tree_points(maps: dict[str, list[tuple[float, float, float]]]) -> dict[str, 
     return {k: [Point(*p) for p in v] for k, v in maps.items()}
 
 
-def hue_points(channels: list[dict]) -> list[Point]:
+def hue_points(channels: list[dict], show: dict | None = None) -> list[Point]:
     """Hue positions are -1..1 with z up; ours are 0..1 with y up."""
-    return [Point((c["x"] + 1) / 2, (c["z"] + 1) / 2, (c["y"] + 1) / 2) for c in channels]
+    pts = [Point((c["x"] + 1) / 2, (c["z"] + 1) / 2, (c["y"] + 1) / 2) for c in channels]
+    if show:
+        apply_order(show, pts, [[f"hue:{c['id']}", f"hue:{c.get('name', '')}"] for c in channels])
+    return pts
+
+
+def hue_skip(show: dict, channels: list[dict]) -> set[int]:
+    """Channel ids the show leaves dark (hue.skip: ids or names)."""
+    skip = {_norm(x) for x in (show.get("hue") or {}).get("skip") or []}
+    return {c["id"] for c in channels if _norm(c["id"]) in skip or _norm(c.get("name", "")) in skip}
+
+
+def led_points(show: dict) -> list[Point]:
+    """The leds lane: its lights in a row, left to right in the order given."""
+    ents = (show.get("leds") or {}).get("entities") or []
+    n = len(ents)
+    pts = [Point(i / (n - 1) if n > 1 else 0.5, 0.5, 0.5) for i in range(n)]
+    return apply_order(show, pts, [[f"leds:{i}", f"leds:{e}", e] for i, e in enumerate(ents)])
+
+
+def order_tree(show: dict, strings: dict[str, list[Point]]) -> dict[str, list[Point]]:
+    for k, pts in strings.items():
+        apply_order(show, pts, [["tree", f"tree:{k}"]] * len(pts))
+    return strings
 
 
 # ---------------------------------------------------------------- the clock
@@ -443,6 +695,7 @@ class ShowTreeFx(WarmTwinkle):
     def _sync(self) -> None:
         if self.version != self.player.version:
             self.version = self.player.version
+            order_tree(self.player.show, self.strings)
             self.renderers = {
                 k: LaneRenderer(self.player.show, "tree", pts, self.player.tl, k)
                 for k, pts in self.strings.items()
@@ -479,6 +732,9 @@ class ShowPlayer:
         self.hue_channels: list[dict] = []
         self.hue_version = -1
         self.hue_last: list[Color] = []
+        self.hue_dark: set[int] = set()
+        self.led_renderer: LaneRenderer | None = None
+        self.led_version = -1
 
     def update_show(self, show: dict) -> None:
         """Live edit while playing (from the editor)."""
@@ -496,10 +752,24 @@ class ShowPlayer:
             return {c["id"]: (0.0, 0.0, 0.0) for c in self.hue_channels}
         if self.hue_version != self.version or self.hue_renderer is None:
             self.hue_version = self.version
-            self.hue_renderer = LaneRenderer(self.show, "hue", hue_points(self.hue_channels), self.tl, "hue")
+            self.hue_renderer = LaneRenderer(
+                self.show, "hue", hue_points(self.hue_channels, self.show), self.tl, "hue"
+            )
+            self.hue_dark = hue_skip(self.show, self.hue_channels)
         cols = self.hue_renderer.render(st)
+        cols = [(0.0, 0.0, 0.0) if c["id"] in self.hue_dark else col for c, col in zip(self.hue_channels, cols)]
         self.hue_last = cols
         return {c["id"]: col for c, col in zip(self.hue_channels, cols)}
+
+    def led_frame(self) -> list[Color] | None:
+        """Colours for the leds lane, or None while the clock isn't running."""
+        st = self.clock.t()
+        if st is None or self.finished:
+            return None
+        if self.led_version != self.version or self.led_renderer is None:
+            self.led_version = self.version
+            self.led_renderer = LaneRenderer(self.show, "leds", led_points(self.show), self.tl, "leds")
+        return self.led_renderer.render(st)
 
 
 async def wait_for_playing(hass, entity_id: str, timeout: float = 12.0) -> float | None:

@@ -1,5 +1,6 @@
-"""Plays shows: tree through FxRunner, Hue through HueEntertainment, music through a
-media_player, all on one clock. Also keeps the saved shows and the editor's preview."""
+"""Plays shows: tree through FxRunner, Hue through HueEntertainment, the leds lane through
+Home Assistant light calls, music through a media_player, all on one clock. Also keeps
+the saved shows and the editor's preview."""
 
 from __future__ import annotations
 
@@ -23,6 +24,9 @@ from .show import (
     ShowTreeFx,
     Timeline,
     hue_points,
+    hue_skip,
+    led_points,
+    order_tree,
     tree_points,
     wait_for_playing,
 )
@@ -30,6 +34,8 @@ from .show import (
 _LOGGER = logging.getLogger(__name__)
 STORAGE_KEY = "twinkly_fx.shows"
 HUE_FPS = 50
+LED_FPS = 25
+LED_SCENE = "twinkly_fx_leds_before_show"
 SHOWS_DIR = Path(__file__).parent / "shows"
 
 
@@ -93,11 +99,15 @@ class ShowManager:
         self.media_entity: str | None = None
         self.task: asyncio.Task | None = None
         self.hue_task: asyncio.Task | None = None
+        self.led_task: asyncio.Task | None = None
+        self.led_restore = False
         self.last_error: str | None = None
         # editor preview (no devices)
         self.preview_show: dict | None = None
         self.preview_tree: dict[str, LaneRenderer] = {}
         self.preview_hue: LaneRenderer | None = None
+        self.preview_leds: LaneRenderer | None = None
+        self.preview_dark: set[int] = set()
         self.preview_points: dict | None = None
         self.preview_last_t: float | None = None
 
@@ -130,9 +140,19 @@ class ShowManager:
                 self.last_error = str(err)
                 _LOGGER.warning("Show without Hue: %s", err)
 
+        leds = show.get("leds") or {}
+        if leds.get("entities"):
+            try:
+                await self._leds_start(leds)
+                self.led_task = self.hass.async_create_background_task(
+                    self._led_loop(player, leds), "twinkly_fx_show_leds"
+                )
+            except HomeAssistantError as err:
+                _LOGGER.warning("Show without the leds lane: %s", err)
+
         if hosts:
             _, maps = await self.runner.maps_for(hosts)
-            strings = tree_points(maps)
+            strings = order_tree(show, tree_points(maps))
             await self.runner._start(  # noqa: SLF001 - same package
                 hosts, False, lambda devs: ShowTreeFx(player, strings, palette), "show"
             )
@@ -195,12 +215,59 @@ class ShowManager:
 
     async def _finish(self, player: ShowPlayer) -> None:
         player.finished = True
-        if self.hue_task and not self.hue_task.done():
-            self.hue_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self.hue_task
-        self.hue_task = None
+        for task in (self.hue_task, self.led_task):
+            if task and not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+        self.hue_task = self.led_task = None
         await self.hue.stop()
+        await self._leds_restore()
+
+    # ------------------------------------------------------------ leds lane
+    async def _leds_start(self, leds: dict) -> None:
+        """Remember how the lights were, switch them (and `off`) off."""
+        ents = list(leds.get("entities") or [])
+        extra = list(leds.get("off") or [])
+        await self.hass.services.async_call(
+            "scene", "create", {"scene_id": LED_SCENE, "snapshot_entities": ents + extra}, blocking=True
+        )
+        self.led_restore = True
+        await self.hass.services.async_call(
+            "light", "turn_off", {"entity_id": ents + extra, "transition": 0}, blocking=True
+        )
+
+    async def _leds_restore(self) -> None:
+        if not self.led_restore:
+            return
+        self.led_restore = False
+        with suppress(Exception):
+            await self.hass.services.async_call(
+                "scene", "turn_on", {"entity_id": f"scene.{LED_SCENE}", "transition": 0.5}, blocking=True
+            )
+
+    async def _led_loop(self, player: ShowPlayer, leds: dict) -> None:
+        """Send the leds lane as light calls, only when a light changes enough."""
+        ents = list(leds.get("entities") or [])
+        fps = float(leds.get("fps") or LED_FPS)
+        sent: dict[str, tuple] = {e: ("off",) for e in ents}
+        loop = asyncio.get_running_loop()
+        start, n = loop.time(), 0
+        while not player.finished:
+            cols = player.led_frame()
+            if cols is not None:
+                for ent, c in zip(ents, cols):
+                    call = _led_call(c, sent[ent], 1.0 / fps)
+                    if call is None:
+                        continue
+                    service, data, state = call
+                    sent[ent] = state
+                    with suppress(Exception):
+                        await self.hass.services.async_call(
+                            "light", service, {"entity_id": ent, **data}, blocking=False
+                        )
+            n += 1
+            await asyncio.sleep(max(0.0, start + n / fps - loop.time()))
 
     async def _hue_loop(self, player: ShowPlayer) -> None:
         loop = asyncio.get_running_loop()
@@ -255,32 +322,63 @@ class ShowManager:
             except HomeAssistantError as err:
                 self.last_error = str(err)
         self.preview_points = {"tree": tree, "hue": hue}
-        self.preview_tree, self.preview_hue = {}, None
+        self.preview_tree, self.preview_hue, self.preview_leds = {}, None, None
         return self.preview_points
 
     def preview_draft(self, show: dict) -> None:
         self.preview_show = show
-        self.preview_tree, self.preview_hue = {}, None
+        self.preview_tree, self.preview_hue, self.preview_leds = {}, None, None
 
     def preview_frame(self, t: float) -> dict:
         show, pts = self.preview_show, self.preview_points
         if not show or pts is None:
             return {"tree": {}, "hue": []}
         if self.preview_last_t is not None and (t < self.preview_last_t - 0.05 or t > self.preview_last_t + 1.0):
-            self.preview_tree, self.preview_hue = {}, None   # seek: restart stateful effects
+            self.preview_tree, self.preview_hue, self.preview_leds = {}, None, None   # seek
         self.preview_last_t = t
         tl = None
         if not self.preview_tree and pts["tree"]:
             tl = Timeline(show)
-            self.preview_tree = {
-                k: LaneRenderer(show, "tree", tree_points({k: v})[k], tl, k) for k, v in pts["tree"].items()
-            }
+            strings = order_tree(show, tree_points(pts["tree"]))
+            self.preview_tree = {k: LaneRenderer(show, "tree", v, tl, k) for k, v in strings.items()}
         if self.preview_hue is None and pts["hue"]:
-            self.preview_hue = LaneRenderer(show, "hue", hue_points(pts["hue"]), tl or Timeline(show), "hue")
+            tl = tl or Timeline(show)
+            self.preview_hue = LaneRenderer(show, "hue", hue_points(pts["hue"], show), tl, "hue")
+            self.preview_dark = hue_skip(show, pts["hue"])
+        if self.preview_leds is None and (show.get("leds") or {}).get("entities"):
+            self.preview_leds = LaneRenderer(show, "leds", led_points(show), tl or Timeline(show), "leds")
+        hue = []
+        if self.preview_hue:
+            hue = [
+                "000000" if ch["id"] in self.preview_dark else _hex1(c)
+                for ch, c in zip(pts["hue"], self.preview_hue.render(t))
+            ]
         return {
             "tree": {k: _hex(r.render(t)) for k, r in self.preview_tree.items()},
-            "hue": [_hex1(c) for c in self.preview_hue.render(t)] if self.preview_hue else [],
+            "hue": hue,
+            "leds": [_hex1(c) for c in self.preview_leds.render(t)] if self.preview_leds else [],
         }
+
+
+def _led_call(c, last: tuple, period: float):
+    """light service call for one colour, or None if it hasn't changed enough.
+    Returns (service, data, state) where state is what we remember as sent."""
+    v = max(c)
+    if v < 8:
+        if last[0] == "off":
+            return None
+        return "turn_off", {"transition": 0}, ("off",)
+    rgb = tuple(int(round(x * 255 / v)) for x in c)
+    bri = int(round(v))
+    if last[0] == "on":
+        _, lrgb, lbri = last
+        if abs(bri - lbri) < 10 and max(abs(a - b) for a, b in zip(rgb, lrgb)) < 16:
+            return None
+        # jumps up (a note) are instant, the rest glides to the next frame
+        tr = 0 if bri - lbri > 60 else round(period, 3)
+    else:
+        tr = 0
+    return "turn_on", {"rgb_color": list(rgb), "brightness": bri, "transition": tr}, ("on", rgb, bri)
 
 
 def _hex1(c) -> str:

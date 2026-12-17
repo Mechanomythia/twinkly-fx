@@ -205,6 +205,34 @@ async def main():
     for k in range(60): mgr.preview_frame(60 + k / 20)
     check("preview frame cost", (time.perf_counter() - t0) / 60 < 0.02, f"{(time.perf_counter()-t0)/60*1000:.1f} ms/frame")
 
+    # 7. leds lane (Carol of the Bells): saved, switched off, one LED per note, restored
+    lc = []
+    async def lightsvc(call):
+        lc.append((call.domain, call.service, dict(call.data), round(mgr.player.clock.t() or -1, 3) if mgr.player else None))
+    for d, sv in (("light", "turn_on"), ("light", "turn_off"), ("scene", "create"), ("scene", "turn_on")):
+        hass.services.async_register(d, sv, lightsvc)
+    carol = mgr.store.find("Carol of the Bells")
+    check("Carol of the Bells bundled", carol and carol["leds"]["entities"][0] == "light.nfc_reader_nfc_led_1")
+    srv = DtlsServer(); await asyncio.sleep(0.6)
+    await mgr.play(carol["id"], [], start=0.0, media=False)
+    await asyncio.sleep(3.3)
+    await mgr.stop()
+    await asyncio.sleep(0.2); srv.close()
+    kinds = [(c[0], c[1]) for c in lc]
+    check("leds: state saved in a scene first, everything off, restored at the end",
+          kinds[0] == ("scene", "create") and kinds[1] == ("light", "turn_off") and kinds[-1] == ("scene", "turn_on")
+          and "light.nfc_reader_nfc_shimmer" in lc[0][2]["snapshot_entities"], kinds[:2] + kinds[-1:])
+    ons = [(c[2]["entity_id"], c[3]) for c in lc if c[1] == "turn_on" and c[0] == "light" and c[2].get("brightness", 0) > 120]
+    firsts = []
+    for e, t in ons:
+        if t is not None and t < 1.0 and (not firsts or firsts[-1][0] != e):
+            firsts.append((e, t))
+    check("leds: one LED per staccato note, in order, on time",
+          [e[-1] for e, _ in firsts[:4]] == ["1", "2", "3", "4"]
+          and all(abs(t - m) < 0.1 for (_, t), m in zip(firsts, [0.291, 0.469, 0.648, 0.826])), firsts[:4])
+    n_calls = sum(1 for c in lc if c[0] == "light")
+    check("leds: calls only when something changes", n_calls < 120, f"{n_calls} light calls in 3.3 s")
+
     await sess.close(); await hue_sess.close()
     await hass.async_stop()
     print(f"\n{sum(ok)}/{len(ok)} passed")
